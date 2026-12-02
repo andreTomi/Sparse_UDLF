@@ -52,7 +52,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -65,6 +67,7 @@ class RFECore {
  public:
   using M = CSRMatrix<float>;
   using idx_t = M::size_type;
+  using offset_t = M::offset_type;
   using Triplet = M::Triplet;
 
   // rk: row-major rank lists, n*l ints (legacy stride l). Read AND written in
@@ -165,6 +168,7 @@ class RFECore {
       }
     }
     const double t_loop_1 = prof ? omp_get_wtime() : 0.0;
+    trace_memory_boundary("F1_BEFORE_CSR", &alloc);
     M sim((idx_t)n_, (idx_t)n_, 0);
     const double t_build_0 = prof ? omp_get_wtime() : 0.0;
     M::build_from_partial_results(sim, alloc, ranges);
@@ -284,6 +288,7 @@ class RFECore {
         }
       }
     }
+    trace_memory_boundary("F2_BEFORE_CSR", &alloc);
     M emb((idx_t)n_, (idx_t)n_, 0);
     M::build_from_partial_results(emb, alloc, ranges);
     emb_ = std::move(emb);
@@ -327,6 +332,7 @@ class RFECore {
 void f3_create_reverse_emb() {
   // Values: emb^T, exactly. transpose() copies each cell once with no
   // arithmetic, so there is no accumulation order to preserve.
+  trace_memory_boundary("F3_BEFORE_TRANSPOSE");
   remb_ = emb_.transpose();
 }
 
@@ -402,6 +408,7 @@ void f4_combine_reverse_emb() {
       }
     }
   }
+  trace_memory_boundary("F4_BEFORE_CSR", &alloc);
   M out((idx_t)n_, (idx_t)n_, 0);
   M::build_from_partial_results(out, alloc, ranges);
   emb_ = std::move(out);   // emb is REPLACED, as in the legacy
@@ -436,6 +443,7 @@ void f4_combine_reverse_emb() {
   // ASCENDING COLUMN ORDER -- so the input sequence matches for_each_in_row's,
   // which is what makes the std::sort tie-break reproduce.
   void f5_sort_emb() {
+    trace_memory_boundary("F5_SORT_ENTRY");
     // NEGATIVE CONTROL, bench-only, OFF by default. The tie population is a
     // COUNT, not an EXPOSURE: the F5 tie-break only reaches the Gram if two rows
     // tied in `ee` contribute NON-ZERO values to the same cell in different
@@ -501,6 +509,7 @@ void f4_combine_reverse_emb() {
   // std::map operator[] lookup of a key that came FROM emb[q], so it always
   // hits; get() is the value-equivalent read (no spurious 0.0f insertion).
   void f5_effect_estimation_emb() {
+    trace_memory_boundary("F5_EFFECT_ENTRY");
     ee_.assign((std::size_t)n_, 0.0f);
     const int nt = omp_get_max_threads();
     const std::size_t chunk = ((std::size_t)n_ + (std::size_t)nt - 1) / (std::size_t)nt;
@@ -681,6 +690,16 @@ void f4_combine_reverse_emb() {
     const double t_inv_0 = prof ? omp_get_wtime() : 0.0;
     build_emb_inverted_by_sorted_ee();
     const double t_inv_1 = prof ? omp_get_wtime() : 0.0;
+    trace_memory_boundary("F6_INVERTED_INDEX_DONE");
+
+#ifdef RFE_TESTING
+    if (!f6_legacy_builder_for_test_) {
+#else
+    {
+#endif
+      f6_build_gram_bounded(t_f6_0, t_inv_0, t_inv_1);
+      return;
+    }
 
     const int nt = omp_get_max_threads();
     const std::size_t chunk = ((std::size_t)n_ + (std::size_t)nt - 1) / (std::size_t)nt;
@@ -766,10 +785,26 @@ void f4_combine_reverse_emb() {
         }
       }
     }
+    trace_memory_boundary("F6_TRIPLET_EMISSION_DONE", &alloc);
     if (runprof_.enabled)
-      capture_run_memory(runprof_.rss_f6_emit_done_kb,
-                         runprof_.peak_f6_emit_done_kb);
+      capture_run_memory(runprof_.rss_f6_prealloc_done_kb,
+                         runprof_.peak_f6_prealloc_done_kb);
     if (prof) {
+      f6prof_.row_acc_cols_capacity_bytes = 0;
+      f6prof_.row_acc_vals_capacity_bytes = 0;
+      f6prof_.row_acc_cols_capacity_bytes_max = 0;
+      f6prof_.row_acc_vals_capacity_bytes_max = 0;
+      for (const RowAcc& acc : accs) {
+        const size_t cols_bytes = acc.cols.capacity() * sizeof(idx_t);
+        const size_t vals_bytes = acc.vals.capacity() * sizeof(float);
+        f6prof_.row_acc_cols_capacity_bytes += cols_bytes;
+        f6prof_.row_acc_vals_capacity_bytes += vals_bytes;
+        f6prof_.row_acc_cols_capacity_bytes_max =
+            std::max(f6prof_.row_acc_cols_capacity_bytes_max, cols_bytes);
+        f6prof_.row_acc_vals_capacity_bytes_max =
+            std::max(f6prof_.row_acc_vals_capacity_bytes_max, vals_bytes);
+      }
+      f6prof_.m_disc = f6prof_.m_sort = f6prof_.m_acc = f6prof_.m_emit = 0.0;
       f6prof_.t_inv = t_inv_1 - t_inv_0;
       f6prof_.t_disc = f6prof_.t_sort = f6prof_.t_acc = f6prof_.t_emit = 0.0;
       f6prof_.cand_raw = f6prof_.cand_uniq = f6prof_.inner_iters = 0;
@@ -789,8 +824,11 @@ void f4_combine_reverse_emb() {
     }
     const double t_build_0 = prof ? omp_get_wtime() : 0.0;
     M gram((idx_t)n_, (idx_t)n_, 0);
-    M::build_from_partial_results(gram, alloc, ranges);
+    trace_memory_boundary("F6_CSR_ASSEMBLY_START", &alloc);
+    M::build_from_partial_results(
+        gram, alloc, ranges, prof ? &f6prof_.build_profile : nullptr);
     gram_ = std::move(gram);
+    trace_memory_boundary("F6_ASSEMBLY_DONE");
     if (runprof_.enabled)
       capture_run_memory(runprof_.rss_f6_assembly_done_kb,
                          runprof_.peak_f6_assembly_done_kb);
@@ -812,6 +850,197 @@ void f4_combine_reverse_emb() {
     // incElems is the SAME support as the Gram rows by construction (pass 1
     // created exactly the candidates pass 2 filled), so it is read off gram_
     // rather than stored twice. incElemsL is the legacy's list-based set.
+    if (prof) f6prof_.t_total = omp_get_wtime() - t_f6_0;
+    build_inc_elems_l();
+  }
+
+  void f6_build_gram_bounded(double t_f6_0, double t_inv_0,
+                             double t_inv_1) {
+    const bool prof = f6prof_.enabled;
+    const int nt = omp_get_max_threads();
+    const std::size_t n = (std::size_t)n_;
+    const std::size_t chunk = (n + (std::size_t)nt - 1) / (std::size_t)nt;
+    std::vector<std::size_t> row_counts(n, 0);
+    std::vector<RowAcc> accs((std::size_t)nt);
+    std::vector<double> p_disc((std::size_t)nt, 0.0);
+    std::vector<double> p_sort((std::size_t)nt, 0.0);
+    std::vector<double> p_acc((std::size_t)nt, 0.0);
+    std::vector<long long> p_raw((std::size_t)nt, 0);
+    std::vector<long long> p_uniq((std::size_t)nt, 0);
+    std::vector<long long> p_inn((std::size_t)nt, 0);
+    std::vector<unsigned char> support_mismatch((std::size_t)nt, 0);
+
+    auto discover = [this, prof, &p_disc, &p_sort, &p_raw, &p_uniq](
+                        std::size_t row, int tid, RowAcc& acc,
+                        bool count_candidates) {
+      acc.clear();
+      const auto& qs = inv_of_col_[(idx_t)row];
+      const double t0 = prof ? omp_get_wtime() : 0.0;
+      for (std::uint32_t t : qs) {
+        const int q = sorted_ee_[(std::size_t)t];
+        for (const int col : sorted_emb_[(std::size_t)q])
+          acc.add_candidate((idx_t)col);
+      }
+      const double t1 = prof ? omp_get_wtime() : 0.0;
+      const std::size_t raw = acc.cols.size();
+      acc.finalize_candidates();
+      const double t2 = prof ? omp_get_wtime() : 0.0;
+      if (prof) {
+        p_disc[(std::size_t)tid] += t1 - t0;
+        p_sort[(std::size_t)tid] += t2 - t1;
+        if (count_candidates) {
+          p_raw[(std::size_t)tid] += (long long)raw;
+          p_uniq[(std::size_t)tid] += (long long)acc.size();
+        }
+      }
+    };
+
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (int c = 0; c < nt; ++c) {
+      const int tid = omp_get_thread_num();
+      RowAcc& acc = accs[(std::size_t)tid];
+      const std::size_t r0 = std::min(n, (std::size_t)c * chunk);
+      const std::size_t r1 = std::min(n, (std::size_t)(c + 1) * chunk);
+      for (std::size_t row = r0; row < r1; ++row) {
+        discover(row, tid, acc, true);
+        row_counts[row] = acc.size();
+        acc.clear();
+      }
+    }
+    trace_memory_boundary("F6_SUPPORT_COUNTED", nullptr,
+                          row_counts.capacity() * sizeof(std::size_t));
+    if (runprof_.enabled)
+      capture_run_memory(runprof_.rss_f6_prealloc_done_kb,
+                         runprof_.peak_f6_prealloc_done_kb);
+
+    std::vector<offset_t> row_ptr(n + 1, 0);
+    std::size_t total = 0;
+    for (std::size_t row = 0; row < n; ++row) {
+      if (row_counts[row] > std::numeric_limits<std::size_t>::max() - total)
+        throw std::length_error("RFE F6 CSR size overflow");
+      total += row_counts[row];
+      if (total > std::numeric_limits<offset_t>::max())
+        throw std::length_error("RFE F6 CSR exceeds index range");
+      row_ptr[row + 1] = (offset_t)total;
+    }
+
+    const std::size_t cell_bytes = sizeof(float) + sizeof(idx_t);
+    if (total > std::numeric_limits<std::size_t>::max() / cell_bytes)
+      throw std::length_error("RFE F6 output byte size overflow");
+    const std::size_t output_bytes = total * cell_bytes;
+
+    trace_memory_boundary("F6_BEFORE_OUTPUT_ALLOC", nullptr,
+                          row_ptr.capacity() * sizeof(offset_t) + output_bytes);
+    std::vector<idx_t> columns(total);
+    std::vector<float> values(total);
+    trace_memory_boundary("F6_OUTPUT_ALLOCATED", nullptr,
+                          row_ptr.capacity() * sizeof(offset_t) +
+                              columns.capacity() * sizeof(idx_t) +
+                              values.capacity() * sizeof(float));
+    trace_memory_boundary("F6_CSR_ASSEMBLY_START", nullptr,
+                          row_ptr.capacity() * sizeof(offset_t) +
+                              columns.capacity() * sizeof(idx_t) +
+                              values.capacity() * sizeof(float));
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (int c = 0; c < nt; ++c) {
+      const int tid = omp_get_thread_num();
+      RowAcc& acc = accs[(std::size_t)tid];
+      const std::size_t r0 = std::min(n, (std::size_t)c * chunk);
+      const std::size_t r1 = std::min(n, (std::size_t)(c + 1) * chunk);
+      for (std::size_t row = r0; row < r1; ++row) {
+        discover(row, tid, acc, false);
+        const auto& qs = inv_of_col_[(idx_t)row];
+        const double t0 = prof ? omp_get_wtime() : 0.0;
+        for (std::uint32_t t : qs) {
+          const int q = sorted_ee_[(std::size_t)t];
+          const float wi = ee_[(std::size_t)q];
+          const float vi = emb_.get((idx_t)q, (idx_t)row);
+          for (const int col : sorted_emb_[(std::size_t)q]) {
+            const float vj = emb_.get((idx_t)q, (idx_t)col);
+            acc.add((idx_t)col, (vi * vj) * wi * 1.0f);
+          }
+        }
+        const double t1 = prof ? omp_get_wtime() : 0.0;
+        const std::size_t begin = row_ptr[row];
+        if (acc.size() != row_counts[row]) {
+          support_mismatch[(std::size_t)tid] = 1;
+          continue;
+        }
+        for (std::size_t j = 0; j < acc.size(); ++j) {
+          columns[begin + j] = acc.col(j);
+          values[begin + j] = acc.val(j);
+        }
+        if (prof) {
+          p_acc[(std::size_t)tid] += t1 - t0;
+          for (std::uint32_t t : qs)
+            p_inn[(std::size_t)tid] += (long long)sorted_emb_[
+                (std::size_t)sorted_ee_[(std::size_t)t]].size();
+        }
+        acc.clear();
+      }
+    }
+    if (std::find(support_mismatch.begin(), support_mismatch.end(), 1) !=
+        support_mismatch.end())
+      throw std::logic_error("RFE F6 row support changed between passes");
+
+    trace_memory_boundary("F6_CSR_FILLED", nullptr,
+                          row_ptr.capacity() * sizeof(offset_t) +
+                              columns.capacity() * sizeof(idx_t) +
+                              values.capacity() * sizeof(float));
+    M gram((idx_t)n_, (idx_t)n_, 0);
+    gram.assign_sorted_rows(std::move(row_ptr), std::move(columns),
+                            std::move(values));
+    gram_ = std::move(gram);
+    if (runprof_.enabled)
+      capture_run_memory(runprof_.rss_f6_assembly_done_kb,
+                         runprof_.peak_f6_assembly_done_kb);
+    trace_memory_boundary("F6_ASSEMBLY_DONE");
+
+    if (prof) {
+      f6prof_.row_acc_cols_capacity_bytes = 0;
+      f6prof_.row_acc_vals_capacity_bytes = 0;
+      f6prof_.row_acc_cols_capacity_bytes_max = 0;
+      f6prof_.row_acc_vals_capacity_bytes_max = 0;
+      for (const RowAcc& acc : accs) {
+        const size_t cols_bytes = acc.cols.capacity() * sizeof(idx_t);
+        const size_t vals_bytes = acc.vals.capacity() * sizeof(float);
+        f6prof_.row_acc_cols_capacity_bytes += cols_bytes;
+        f6prof_.row_acc_vals_capacity_bytes += vals_bytes;
+        f6prof_.row_acc_cols_capacity_bytes_max =
+            std::max(f6prof_.row_acc_cols_capacity_bytes_max, cols_bytes);
+        f6prof_.row_acc_vals_capacity_bytes_max =
+            std::max(f6prof_.row_acc_vals_capacity_bytes_max, vals_bytes);
+      }
+      f6prof_.t_inv = t_inv_1 - t_inv_0;
+      f6prof_.t_disc = f6prof_.t_sort = f6prof_.t_acc = f6prof_.t_emit = 0.0;
+      f6prof_.cand_raw = f6prof_.cand_uniq = f6prof_.inner_iters = 0;
+      for (int i = 0; i < nt; ++i) {
+        f6prof_.t_disc += p_disc[(std::size_t)i];
+        f6prof_.t_sort += p_sort[(std::size_t)i];
+        f6prof_.t_acc += p_acc[(std::size_t)i];
+        f6prof_.cand_raw += p_raw[(std::size_t)i];
+        f6prof_.cand_uniq += p_uniq[(std::size_t)i];
+        f6prof_.inner_iters += p_inn[(std::size_t)i];
+        f6prof_.m_disc = std::max(f6prof_.m_disc, p_disc[(std::size_t)i]);
+        f6prof_.m_sort = std::max(f6prof_.m_sort, p_sort[(std::size_t)i]);
+        f6prof_.m_acc = std::max(f6prof_.m_acc, p_acc[(std::size_t)i]);
+      }
+      auto& b = f6prof_.bounded_profile;
+      b.row_counts_bytes = row_counts.capacity() * sizeof(std::size_t);
+      b.row_ptr_bytes = (n + 1) * sizeof(offset_t);
+      b.output_payload_bytes = output_bytes;
+      b.scratch_cols_bytes = f6prof_.row_acc_cols_capacity_bytes;
+      b.scratch_vals_bytes = f6prof_.row_acc_vals_capacity_bytes;
+      b.total_cells = total;
+      f6prof_.inv_min = (long long)n_;
+      f6prof_.inv_max = 0;
+      for (std::size_t row = 0; row < n; ++row) {
+        const long long count = (long long)inv_of_col_[row].size();
+        f6prof_.inv_min = std::min(f6prof_.inv_min, count);
+        f6prof_.inv_max = std::max(f6prof_.inv_max, count);
+      }
+      f6prof_.t_build = omp_get_wtime() - t_inv_1;
+    }
     if (prof) f6prof_.t_total = omp_get_wtime() - t_f6_0;
     build_inc_elems_l();
   }
@@ -1107,6 +1336,11 @@ void validate_input() {
     // H4: validate input at the START of run() -- O(N*L) fail-fast before any computation
     validate_input();
 
+    if (memory_trace_) {
+      memory_trace_start_ = omp_get_wtime();
+      trace_memory_boundary("INPUT_READY");
+    }
+
     // The profile lives HERE, beside the sequence, not in the bench. A profile
     // outside run() would measure its own copy -- which is the defect X9 names,
     // and it is exactly how the pre-t-loop "full pipeline" numbers happened.
@@ -1114,7 +1348,7 @@ void validate_input() {
     if (prof) {
       runprof_.begin(t_, n_, l_);
       runprof_.cumulative_peak_kb = peak_kb();
-      reset_peak();
+      if (!memory_trace_) reset_peak();
     }
     const double R0 = prof ? omp_get_wtime() : 0.0;
 
@@ -1128,82 +1362,134 @@ void validate_input() {
     };
 
     tm(runprof_.t_f1, [this] { f1_rank_norm(); });
-    if (prof) { runprof_.pk_f1 = (double)remember_run_peak(); reset_peak(); }
+    trace_memory_boundary("F1_DONE");
+    // F1's position index is stale after rank sorting; CC rebuilds it from the
+    // post-F7b ranks before its next use.
+    std::vector<std::vector<std::uint32_t>>().swap(inv_rows_);
+    std::vector<std::vector<std::uint32_t>>().swap(inv_pos_);
+    std::vector<std::size_t>().swap(inv_n_);
+    trace_memory_boundary("F1_POSITION_INDEX_RELEASED");
+    if (prof) {
+      runprof_.pk_f1 = (double)remember_run_peak();
+      if (!memory_trace_) reset_peak();
+    }
     for (int ct = 0; ct < t_; ++ct) {
       tm(runprof_.t_f2t, [this] { f2_create_emb(); });
+      trace_memory_boundary("TLOOP_F2_DONE", nullptr, 0, ct);
       tm(runprof_.t_f3t, [this] { f3_create_reverse_emb(); });
+      trace_memory_boundary("TLOOP_F3_DONE", nullptr, 0, ct);
       tm(runprof_.t_f4t, [this] { f4_combine_reverse_emb(); });
+      trace_memory_boundary("TLOOP_F4_DONE", nullptr, 0, ct);
       // emb state ENTERING f7a -- that is what drives f7a's work, so it is
       // recorded here, before f7a rewrites the rank lists.
       if (prof) runprof_.record_emb(emb_, *this);
       tm(runprof_.t_f7at, [this] { f7a_rerank_by_emb_sim(); });
+      trace_memory_boundary("TLOOP_DONE", nullptr, 0, ct);
     }
-    if (prof) { runprof_.pk_tloop = (double)remember_run_peak(); reset_peak(); }
+    if (prof) {
+      runprof_.pk_tloop = (double)remember_run_peak();
+      if (!memory_trace_) reset_peak();
+    }
     tm(runprof_.t_embrr, [this] {
       f2_create_emb(); f3_create_reverse_emb(); f4_combine_reverse_emb();
     });
+    trace_memory_boundary("FINAL_EMBEDDING_DONE");
     if (prof) {
       runprof_.pk_embrr = (double)remember_run_peak();
       capture_run_memory(runprof_.rss_before_f5_kb, runprof_.peak_before_f5_kb);
-      reset_peak();
+      if (!memory_trace_) reset_peak();
     }
     tm(runprof_.t_f5sort,  [this] { f5_sort_emb(); });
     tm(runprof_.t_f5eff,   [this] { f5_effect_estimation_emb(); });
+    trace_memory_boundary("F5_DONE");
     if (prof) {
       runprof_.pk_f5 = (double)remember_run_peak();
       capture_run_memory(runprof_.rss_before_f6_kb, runprof_.peak_before_f6_kb);
-      reset_peak();
+      if (!memory_trace_) reset_peak();
     }
+    trace_memory_boundary("F6_ENTRY");
     tm(runprof_.t_f6,      [this] { f6_gram_and_inc_elems(); });
     if (prof) {
       runprof_.pk_f6 = (double)remember_run_peak();
       capture_run_memory(runprof_.rss_after_f6_kb, runprof_.peak_after_f6_kb);
-      reset_peak();
+      if (!memory_trace_) reset_peak();
     }
+    trace_memory_boundary("F6_EXIT");
     tm(runprof_.t_f7b,     [this] { f7b_rerank_cprr_tail(); });
     if (prof) {
       runprof_.pk_f7b = (double)remember_run_peak();
       capture_run_memory(runprof_.rss_after_f7b_kb, runprof_.peak_after_f7b_kb);
     }
+    trace_memory_boundary("F7B_DONE");
 
     // Etapa 9: PERFORM_CCS integration -- post-F7b CC sequence
     if (performCCs_) {
       // 1. Release F1-F7b heavy memory (gram_, inv_of_col_, sim_, remb_).
       //    DOCUMENT: ck_gram()/nnz_sim() become invalid post-CC.
-      if (prof) { remember_run_peak(); reset_peak(); }
+      if (prof) {
+        remember_run_peak();
+        if (!memory_trace_) reset_peak();
+      }
       gram_ = M();           // release memory via move-assignment
       inv_of_col_.clear(); inv_of_col_.shrink_to_fit();
       sim_ = M();
       remb_ = M();
-      if (prof) { runprof_.pk_f8a = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8a = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
 
       // 2. Recompute embeddings over POST-F7b rk_ (T1)
       tm(runprof_.t_f2t, [this] { f2_create_emb(); });
       tm(runprof_.t_f3t, [this] { f3_create_reverse_emb(); });
       tm(runprof_.t_f4t, [this] { f4_combine_reverse_emb(); });
-      if (prof) { runprof_.pk_embrr_cc = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_embrr_cc = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f5sort,  [this] { f5_sort_emb(); });
       tm(runprof_.t_f5eff,   [this] { f5_effect_estimation_emb(); });
-      if (prof) { runprof_.pk_f5_cc = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f5_cc = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
 
       // 3. Rebuild indices on new rk_
       build_position_index();   // F1 index was pre-F7b
       build_inc_elems_l();      // F6 inc_elems_l_ was pre-F7b (legacy rebuilds at ref:1005-1010)
-      if (prof) { runprof_.pk_idx_cc = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_idx_cc = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
 
       // 4. F8a -> F8h
       tm(runprof_.t_f8a, [this] { f8a_create_edges_ccs(); });
-      if (prof) { runprof_.pk_f8a = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8a = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f8b, [this] { f8b_init_th_cc(); });
       tm(runprof_.t_f8c, [this] { f8c_edge_prefix(); });
       tm(runprof_.t_f8d, [this] { f8d_process_ccs(); });
-      if (prof) { runprof_.pk_f8d = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8d = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f8e, [this] { f8e_compute_ccs_emb(); });
-      if (prof) { runprof_.pk_f8e = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8e = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f8f, [this] { f8f_compute_embs_by_ccs(); });
-      if (prof) { runprof_.pk_f8f = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8f = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f8g, [this] { f8g_rerank_cells(); });
-      if (prof) { runprof_.pk_f8g = (double)peak_kb(); reset_peak(); }
+      if (prof) {
+        runprof_.pk_f8g = (double)peak_kb();
+        if (!memory_trace_) reset_peak();
+      }
       tm(runprof_.t_f8h, [this] { f8h_rerank_tail(); });
       if (prof) { runprof_.pk_f8h = (double)peak_kb(); }
     }
@@ -1229,7 +1515,7 @@ void validate_input() {
     long cumulative_peak_kb = -1;
     long rss_before_f5_kb = -1, peak_before_f5_kb = -1;
     long rss_before_f6_kb = -1, peak_before_f6_kb = -1;
-    long rss_f6_emit_done_kb = -1, peak_f6_emit_done_kb = -1;
+    long rss_f6_prealloc_done_kb = -1, peak_f6_prealloc_done_kb = -1;
     long rss_f6_assembly_done_kb = -1, peak_f6_assembly_done_kb = -1;
     long rss_after_f6_kb = -1, peak_after_f6_kb = -1;
     long rss_after_f7b_kb = -1, peak_after_f7b_kb = -1;
@@ -1254,7 +1540,7 @@ void validate_input() {
       cumulative_peak_kb = -1;
       rss_before_f5_kb = peak_before_f5_kb = -1;
       rss_before_f6_kb = peak_before_f6_kb = -1;
-      rss_f6_emit_done_kb = peak_f6_emit_done_kb = -1;
+      rss_f6_prealloc_done_kb = peak_f6_prealloc_done_kb = -1;
       rss_f6_assembly_done_kb = peak_f6_assembly_done_kb = -1;
       rss_after_f6_kb = peak_after_f6_kb = -1;
       rss_after_f7b_kb = peak_after_f7b_kb = -1;
@@ -1360,6 +1646,88 @@ void validate_input() {
 
   void set_run_profile(bool on) { runprof_.enabled = on; }
   const RunProfile& run_profile() const { return runprof_; }
+  void set_memory_trace(bool on) { memory_trace_ = on; }
+
+ private:
+  template <typename T>
+  static std::pair<std::size_t, std::size_t> vector_rows_stats(
+      const std::vector<std::vector<T>>& rows) {
+    std::size_t cells = 0;
+    std::size_t capacity_bytes = rows.capacity() * sizeof(std::vector<T>);
+    for (const auto& row : rows) {
+      cells += row.size();
+      capacity_bytes += row.capacity() * sizeof(T);
+    }
+    return {cells, capacity_bytes};
+  }
+
+  static std::string trace_kb(long value) {
+    return value < 0 ? "NA" : std::to_string(value);
+  }
+
+  void trace_memory_boundary(
+      const char* stage,
+      const std::vector<M::PaddedAllocator>* allocators = nullptr,
+      std::size_t phase_temp_capacity_bytes = 0,
+      int iteration = -1) const {
+    if (!memory_trace_) return;
+
+    std::size_t triplet_cells = 0;
+    std::size_t triplet_capacity_bytes = 0;
+    if (allocators) {
+      for (const auto& allocator : *allocators) {
+        if (!allocator.ptr) continue;
+        triplet_cells += allocator.ptr->size();
+        triplet_capacity_bytes += allocator.ptr->capacity_bytes();
+      }
+    }
+    const auto [position_rows, position_rows_bytes] =
+        vector_rows_stats(inv_rows_);
+    const auto [position_cols, position_cols_bytes] =
+        vector_rows_stats(inv_pos_);
+    const auto [f6_index_cells, f6_index_bytes] =
+        vector_rows_stats(inv_of_col_);
+    const auto [sorted_emb_cells, sorted_emb_bytes] =
+        vector_rows_stats(sorted_emb_);
+    const std::size_t position_index_cells =
+        position_rows + position_cols + inv_n_.size();
+    const std::size_t position_index_bytes =
+        position_rows_bytes + position_cols_bytes +
+        inv_n_.capacity() * sizeof(std::size_t);
+
+    std::cout << "CORE_MEMORY_TRACE,stage=" << stage;
+    if (iteration >= 0) std::cout << ",iteration=" << iteration;
+    std::cout << ",monotonic_s=" << (omp_get_wtime() - memory_trace_start_)
+              << ",rss_kb=" << trace_kb(resident_kb())
+              << ",vmhwm_kb=" << trace_kb(peak_kb())
+              << ",rank_cells=" << rk_.size()
+              << ",rank_capacity_bytes=" << rk_.capacity() * sizeof(int)
+              << ",sim_cells=" << sim_.nnz()
+              << ",sim_capacity_bytes=" << sim_.storage_capacity_bytes()
+              << ",emb_cells=" << emb_.nnz()
+              << ",emb_capacity_bytes=" << emb_.storage_capacity_bytes()
+              << ",remb_cells=" << remb_.nnz()
+              << ",remb_capacity_bytes=" << remb_.storage_capacity_bytes()
+              << ",gram_cells=" << gram_.nnz()
+              << ",gram_capacity_bytes=" << gram_.storage_capacity_bytes()
+              << ",position_index_cells=" << position_index_cells
+              << ",position_index_capacity_bytes=" << position_index_bytes
+              << ",f6_index_cells=" << f6_index_cells
+              << ",f6_index_capacity_bytes=" << f6_index_bytes
+              << ",sorted_emb_cells=" << sorted_emb_cells
+              << ",sorted_emb_capacity_bytes=" << sorted_emb_bytes
+              << ",ee_cells=" << ee_.size()
+              << ",ee_capacity_bytes=" << ee_.capacity() * sizeof(float)
+              << ",sorted_ee_cells=" << sorted_ee_.size()
+              << ",sorted_ee_capacity_bytes="
+              << sorted_ee_.capacity() * sizeof(int)
+              << ",triplet_cells=" << triplet_cells
+              << ",triplet_capacity_bytes=" << triplet_capacity_bytes
+              << ",phase_temp_capacity_bytes=" << phase_temp_capacity_bytes
+              << std::endl;
+  }
+
+ public:
 
 // --------------------------------------------------------------- F1 out --
   const M& sim() const { return sim_; }
@@ -1543,21 +1911,28 @@ void validate_input() {
   // irreducible, see FINDINGS) and the second can.
   //
   // The split is deliberately at the boundaries the code already has:
-  //   disc  -- pass 1, the union walk over sorted_emb
-  //   sort  -- RowAcc::finalize_candidates (insertion sort + dedupe)
-  //   acc   -- pass 2, the ordered accumulation (THE STRICT PART)
-  //   emit  -- triplet emission
-  // plus the two serial phases around the parallel region.
+  //   disc/sort -- candidate discovery and deduplication
+  //   acc        -- ordered accumulation (THE STRICT PART)
+  //   emit       -- legacy-builder triplet emission; zero for bounded build
+  // plus index and builder time.
   // (read by the Stage 3a bench; the struct itself is public so the bench can
   // print the whole record without a dozen accessors)
   public:
+  struct F6BoundedBuildProfile {
+    size_t row_counts_bytes = 0;
+    size_t row_ptr_bytes = 0;
+    size_t output_payload_bytes = 0;
+    size_t scratch_cols_bytes = 0;
+    size_t scratch_vals_bytes = 0;
+    size_t total_cells = 0;
+  };
   struct F6Profile {
     double t_inv = 0.0;         // serial: build_emb_inverted_by_sorted_ee
-    double t_disc = 0.0;        // pass 1: candidate discovery
-    double t_sort = 0.0;        // finalize_candidates
-    double t_acc = 0.0;         // pass 2: ordered accumulation <- the strictness
-    double t_emit = 0.0;        // triplet emission
-    double t_build = 0.0;       // serial: build_from_partial_results
+    double t_disc = 0.0;        // candidate discovery across build passes
+    double t_sort = 0.0;        // candidate sorting/deduplication
+    double t_acc = 0.0;         // ordered accumulation <- the strictness
+    double t_emit = 0.0;        // legacy triplet emission
+    double t_build = 0.0;       // CSR builder path after inverted-index setup
     double t_total = 0.0;       // whole f6_gram_and_inc_elems call
     long long cand_raw = 0;     // candidates WITH multiplicity (union size)
     long long cand_uniq = 0;    // distinct columns per row (Gram row length)
@@ -1569,6 +1944,12 @@ void validate_input() {
     // conflating them is how one ends up with a 833% "percentage". Wall time is
     // governed by the MAX, so both are reported.
     double m_disc = 0, m_sort = 0, m_acc = 0, m_emit = 0;
+    size_t row_acc_cols_capacity_bytes = 0;
+    size_t row_acc_vals_capacity_bytes = 0;
+    size_t row_acc_cols_capacity_bytes_max = 0;
+    size_t row_acc_vals_capacity_bytes_max = 0;
+    F6BoundedBuildProfile bounded_profile;
+    typename M::PartialBuildProfile build_profile;
     int threads = 1;
     bool enabled = false;
   };
@@ -1601,6 +1982,11 @@ void validate_input() {
   // gate run the identical code they ran before the instrumentation existed.
   void set_f6_profile(bool on) { f6prof_.enabled = on; }
   const F6Profile& f6_profile() const { return f6prof_; }
+#ifdef RFE_TESTING
+  void set_f6_legacy_builder_for_test(bool on) {
+    f6_legacy_builder_for_test_ = on;
+  }
+#endif
 
  public:
   // F6's per-row accumulator. Two phases on one buffer: `add_candidate` only
@@ -1929,6 +2315,8 @@ void validate_input() {
   std::size_t n_;
   int l_, k_, t_;
   double pa_;
+  bool memory_trace_ = false;
+  double memory_trace_start_ = 0.0;
   M sim_;
   M emb_;
   M remb_;
@@ -1951,6 +2339,9 @@ void validate_input() {
   M gram_;
   std::vector<std::vector<std::uint32_t>> inv_of_col_;
   std::vector<std::vector<int>> inc_elems_l_;
+#ifdef RFE_TESTING
+  bool f6_legacy_builder_for_test_ = false;
+#endif
   std::vector<std::vector<std::uint32_t>> inv_rows_;
   std::vector<std::vector<std::uint32_t>> inv_pos_;
   std::vector<std::size_t> inv_n_;
@@ -2683,7 +3074,6 @@ inline void RFECore::f8g_rerank_cells() {
   // rebuild the inverted index here to match. H9 proved the index matches the
   // legacy's linear scan WHEN built from the same lists.
   build_position_index();
-
   const std::size_t nn = (std::size_t)n_;
   f8g_inc_elems_.assign(nn, {});
   f8g_inc_elems_l_.assign(nn, {});

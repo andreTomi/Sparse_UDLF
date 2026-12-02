@@ -11,6 +11,7 @@
 #include <numeric>
 #include <iostream>
 #include <cmath>
+#include <limits>
 #include <omp.h>
 
 #include "BlockAllocator.hpp" 
@@ -22,6 +23,27 @@ public:
     using value_type = T;
     using size_type = uint32_t;
     using index_type = uint32_t;
+    using offset_type = size_t;
+
+    struct PartialBuildProfile {
+        size_t triplet_count = 0;
+        size_t triplet_blocks = 0;
+        size_t triplet_capacity_bytes = 0;
+        size_t histogram_capacity_bytes = 0;
+        size_t flags_capacity_bytes = 0;
+        size_t values_capacity_bytes_at_scatter = 0;
+        size_t columns_capacity_bytes_at_scatter = 0;
+        size_t new_count_capacity_bytes = 0;
+        size_t sort_index_capacity_bytes_sum = 0;
+        size_t sort_index_capacity_bytes_max = 0;
+        size_t sort_pair_capacity_bytes_sum = 0;
+        size_t sort_pair_capacity_bytes_max = 0;
+        size_t compaction_row_ptr_capacity_bytes = 0;
+        size_t values_capacity_bytes_final = 0;
+        size_t columns_capacity_bytes_final = 0;
+        size_t row_ptr_capacity_bytes_final = 0;
+        size_t stored_after_compaction = 0;
+    };
 
     struct Triplet {
         size_type row;
@@ -225,22 +247,36 @@ public:
     static void build_from_partial_results(
         CSRMatrix& C, 
         std::vector<PaddedAllocator>& allocators,
-        const std::vector<std::pair<size_type, size_type>>& row_ranges
+        const std::vector<std::pair<size_type, size_type>>& row_ranges,
+        PartialBuildProfile* profile = nullptr
     ) {
         if (C.finalized_) throw std::logic_error("Matrix finalized");
         (void)row_ranges;   // scheduling hint only: v2 needs no range invariant
         const int NT = (int)allocators.size();
         const size_t NR = C.rows_;
+        if (profile) {
+            *profile = PartialBuildProfile{};
+            for (const auto& allocator : allocators) {
+                profile->triplet_count += allocator.ptr->size();
+                profile->triplet_blocks += allocator.ptr->capacity_blocks();
+                profile->triplet_capacity_bytes += allocator.ptr->capacity_bytes();
+            }
+        }
 
         // ---- V1: per-thread row histogram + is_set detection ----------------
-        std::vector<size_type> cur((size_t)NT * NR, 0);
+        std::vector<offset_type> cur((size_t)NT * NR, 0);
         std::vector<char> any_set_t((size_t)NT, 0);
+        if (profile) {
+            profile->histogram_capacity_bytes =
+                cur.capacity() * sizeof(offset_type) +
+                any_set_t.capacity() * sizeof(char);
+        }
         {
             #pragma omp parallel
             {
                 int tid = omp_get_thread_num();
                 if (tid < NT && allocators[tid].ptr->size() > 0) {
-                    size_type* mine = &cur[(size_t)tid * NR];
+                    offset_type* mine = &cur[(size_t)tid * NR];
                     char s = 0;
                     allocators[tid].ptr->for_each([&](const Triplet& t) {
                         mine[t.row]++;
@@ -258,16 +294,16 @@ public:
         // rewrites each thread's count into its absolute cursor in that row.
         size_t total = 0;
         for (size_t r = 0; r < NR; ++r) {
-            C.row_ptr_[r] = (index_type)total;
+            C.row_ptr_[r] = (offset_type)total;
             size_t off = total;
             for (int t = 0; t < NT; ++t) {
-                size_type c = cur[(size_t)t * NR + r];
-                cur[(size_t)t * NR + r] = (size_type)off;
+                offset_type c = cur[(size_t)t * NR + r];
+                cur[(size_t)t * NR + r] = (offset_type)off;
                 off += c;
             }
             total = off;
         }
-        C.row_ptr_[NR] = (index_type)total;
+        C.row_ptr_[NR] = (offset_type)total;
         std::cout << "  [BuildV2] Total triplets: " << total << std::endl;
 
         // ---- V3: scatter each thread's own stream into its cursor slots -----
@@ -277,15 +313,22 @@ public:
         C.col_idx_.resize(total);
         std::vector<uint8_t> flags;
         if (any_set) flags.assign(total, 0);
+        if (profile) {
+            profile->values_capacity_bytes_at_scatter =
+                C.values_.capacity() * sizeof(T);
+            profile->columns_capacity_bytes_at_scatter =
+                C.col_idx_.capacity() * sizeof(index_type);
+            profile->flags_capacity_bytes = flags.capacity() * sizeof(uint8_t);
+        }
         {
             #pragma omp parallel
             {
                 int tid = omp_get_thread_num();
                 if (tid < NT && allocators[tid].ptr->size() > 0) {
-                    size_type* mine = &cur[(size_t)tid * NR];
+                    offset_type* mine = &cur[(size_t)tid * NR];
                     uint8_t* fl = any_set ? flags.data() : nullptr;
                     allocators[tid].ptr->for_each([&](const Triplet& t) {
-                        size_type pos = mine[t.row]++;
+                        offset_type pos = mine[t.row]++;
                         C.values_[pos] = t.value;
                         C.col_idx_[pos] = t.col;
                         if (fl) fl[pos] = (uint8_t)(t.is_set ? 1 : 0);
@@ -295,13 +338,24 @@ public:
         }
         // ---- V4: per-row sort by column + coalesce (parallel over rows) -----
         std::vector<size_type> new_cnt(NR, 0);
+        if (profile)
+            profile->new_count_capacity_bytes =
+                new_cnt.capacity() * sizeof(size_type);
         size_t kept_total = 0;
+        std::vector<size_t> sort_idx_capacities;
+        std::vector<size_t> sort_pair_capacities;
+        if (profile) {
+            sort_idx_capacities.assign((size_t)NT, 0);
+            sort_pair_capacities.assign((size_t)NT, 0);
+        }
         {
             #pragma omp parallel reduction(+:kept_total)
             {
                 std::vector<index_type> idx;                    // mode 0 scratch
                 std::vector<std::pair<index_type, T>> buf;      // mode 0 scratch
                 size_t kept = 0;
+                size_t max_idx_capacity = 0;
+                size_t max_buf_capacity = 0;
                 #pragma omp for schedule(dynamic, 256)
                 for (long long r = 0; r < (long long)NR; ++r) {
                     const size_t rs = C.row_ptr_[r];
@@ -335,6 +389,10 @@ public:
                             }
                         }
                     }
+                    if (profile) {
+                        max_idx_capacity = std::max(max_idx_capacity, idx.capacity());
+                        max_buf_capacity = std::max(max_buf_capacity, buf.capacity());
+                    }
                     uint8_t* fl = any_set ? flags.data() + rs : nullptr;
                     size_t w = 0;
                     for (size_t i = 1; i < m; ++i) {
@@ -352,18 +410,42 @@ public:
                     kept += w + 1;
                 }
                 kept_total += kept;
+                if (profile && (size_t)omp_get_thread_num() < (size_t)NT) {
+                    const size_t tid = (size_t)omp_get_thread_num();
+                    sort_idx_capacities[tid] = max_idx_capacity;
+                    sort_pair_capacities[tid] = max_buf_capacity;
+                }
+            }
+        }
+        if (profile) {
+            for (size_t cap : sort_idx_capacities) {
+                profile->sort_index_capacity_bytes_sum +=
+                    cap * sizeof(index_type);
+                profile->sort_index_capacity_bytes_max = std::max(
+                    profile->sort_index_capacity_bytes_max,
+                    cap * sizeof(index_type));
+            }
+            for (size_t cap : sort_pair_capacities) {
+                profile->sort_pair_capacity_bytes_sum +=
+                    cap * sizeof(std::pair<index_type, T>);
+                profile->sort_pair_capacity_bytes_max = std::max(
+                    profile->sort_pair_capacity_bytes_max,
+                    cap * sizeof(std::pair<index_type, T>));
             }
         }
 
         // ---- V5: compaction across rows (serial; see the contract note) -----
         if (kept_total != total) {
-            std::vector<size_type> new_ptr(NR + 1);
+            std::vector<offset_type> new_ptr(NR + 1);
+            if (profile)
+                profile->compaction_row_ptr_capacity_bytes =
+                    new_ptr.capacity() * sizeof(offset_type);
             size_t acc = 0;
             for (size_t r = 0; r < NR; ++r) {
-                new_ptr[r] = (size_type)acc;
+                new_ptr[r] = (offset_type)acc;
                 acc += new_cnt[r];
             }
-            new_ptr[NR] = (size_type)acc;
+            new_ptr[NR] = (offset_type)acc;
             for (size_t r = 0; r < NR; ++r) {
                 const size_t src = C.row_ptr_[r];
                 const size_t dst = new_ptr[r];
@@ -375,7 +457,7 @@ public:
                              len * sizeof(index_type));
             }
             std::memcpy(C.row_ptr_.data(), new_ptr.data(),
-                        (NR + 1) * sizeof(index_type));
+                        (NR + 1) * sizeof(offset_type));
         }
         // Trim the logical size; the capacity (the pre-dedupe footprint) stays
         // on purpose -- shrink_to_fit() would reallocate and spike the peak,
@@ -383,14 +465,23 @@ public:
         C.values_.resize(kept_total);
         C.col_idx_.resize(kept_total);
         C.finalized_ = true;
+        if (profile) {
+            profile->stored_after_compaction = kept_total;
+            profile->values_capacity_bytes_final =
+                C.values_.capacity() * sizeof(T);
+            profile->columns_capacity_bytes_final =
+                C.col_idx_.capacity() * sizeof(index_type);
+            profile->row_ptr_capacity_bytes_final =
+                C.row_ptr_.capacity() * sizeof(offset_type);
+        }
 
 #ifndef NDEBUG
         // Builder-side invariant check (debug builds only): every producer of
         // every future method goes through here, so a regression fails loudly.
-        assert(C.row_ptr_[NR] == (index_type)C.values_.size());
-        assert(C.row_ptr_[NR] == (index_type)C.col_idx_.size());
+        assert(C.row_ptr_[NR] == (offset_type)C.values_.size());
+        assert(C.row_ptr_[NR] == (offset_type)C.col_idx_.size());
         for (size_t r = 0; r < NR; ++r)
-            for (index_type i = C.row_ptr_[r]; i + 1 < C.row_ptr_[r + 1]; ++i)
+            for (offset_type i = C.row_ptr_[r]; i + 1 < C.row_ptr_[r + 1]; ++i)
                 assert(C.col_idx_[i] < C.col_idx_[i + 1]);
 #endif
 
@@ -512,10 +603,10 @@ private:
     static void multiply_prune_row(size_type i, const CSRMatrix& A, const CSRMatrix& B,
                                     size_t limit, Acc& acc, BlockAllocator<Triplet>& allocator
                                     ) {
-        for (size_type idx_a = A.row_ptr_[i]; idx_a < A.row_ptr_[i + 1]; ++idx_a) {
+        for (offset_type idx_a = A.row_ptr_[i]; idx_a < A.row_ptr_[i + 1]; ++idx_a) {
             size_type k = A.col_idx_[idx_a];
             T val_a = A.values_[idx_a];
-            for (size_type idx_b = B.row_ptr_[k]; idx_b < B.row_ptr_[k + 1]; ++idx_b) {
+            for (offset_type idx_b = B.row_ptr_[k]; idx_b < B.row_ptr_[k + 1]; ++idx_b) {
                 acc.accumulate(B.col_idx_[idx_b], val_a * B.values_[idx_b]);
             }
         }
@@ -611,7 +702,7 @@ public:
             size_t max_bound = 0;
             for (size_t i = r_start; i < r_end; ++i) {
                 size_t bound = 0;
-                for (size_type idx_a = A.row_ptr_[i]; idx_a < A.row_ptr_[i+1]; ++idx_a) {
+                for (offset_type idx_a = A.row_ptr_[i]; idx_a < A.row_ptr_[i+1]; ++idx_a) {
                     size_type k = A.col_idx_[idx_a];
                     bound += (B.row_ptr_[k+1] - B.row_ptr_[k]);
                 }
@@ -746,7 +837,7 @@ public:
                 if (nnz_a == 0 || nnz_b == 0) continue;
 
                 if (nnz_a < nnz_b) {
-                    for (size_type idx = A.row_ptr_[i]; idx < A.row_ptr_[i+1]; ++idx) {
+                    for (offset_type idx = A.row_ptr_[i]; idx < A.row_ptr_[i+1]; ++idx) {
                         size_type col = A.col_idx_[idx];
                         T val_b = B.get(i, col);
                         if (val_b != T{}) {
@@ -755,7 +846,7 @@ public:
                         }
                     }
                 } else {
-                    for (size_type idx = B.row_ptr_[i]; idx < B.row_ptr_[i+1]; ++idx) {
+                    for (offset_type idx = B.row_ptr_[i]; idx < B.row_ptr_[i+1]; ++idx) {
                         size_type col = B.col_idx_[idx];
                         T val_a = A.get(i, col);
                         if (val_a != T{}) {
@@ -776,10 +867,15 @@ public:
     // =========================================================================
     
     size_t nnz() const { return values_.size(); }
+    size_t storage_capacity_bytes() const {
+        return values_.capacity() * sizeof(T) +
+               col_idx_.capacity() * sizeof(index_type) +
+               row_ptr_.capacity() * sizeof(offset_type);
+    }
     size_type rows() const { return rows_; }
     size_type cols() const { return cols_; }
     size_type row_nnz(size_type row) const { 
-        return row_ptr_[row+1] - row_ptr_[row]; 
+        return (size_type)(row_ptr_[row+1] - row_ptr_[row]); 
     }
     
     T get(size_type row, size_type col) const {
@@ -794,7 +890,7 @@ public:
 
     template <typename Func>
     void for_each_in_row(size_type row, Func&& func) const {
-        for (size_type i = row_ptr_[row]; i < row_ptr_[row+1]; ++i) {
+        for (offset_type i = row_ptr_[row]; i < row_ptr_[row+1]; ++i) {
             func(col_idx_[i], values_[i]);
         }
     }
@@ -812,13 +908,13 @@ public:
         result.values_.resize(values_.size());
         result.col_idx_.resize(col_idx_.size());
         
-        std::vector<size_type> current(cols_);
+        std::vector<offset_type> current(cols_);
         for (size_type i = 0; i < cols_; ++i) current[i] = result.row_ptr_[i];
         
         for (size_type r = 0; r < rows_; ++r) {
-            for (size_type j = row_ptr_[r]; j < row_ptr_[r+1]; ++j) {
+            for (offset_type j = row_ptr_[r]; j < row_ptr_[r+1]; ++j) {
                 size_type c = col_idx_[j];
-                size_type dest = current[c]++;
+                offset_type dest = current[c]++;
                 result.values_[dest] = values_[j];
                 result.col_idx_[dest] = r;
             }
@@ -835,11 +931,40 @@ public:
         std::fill(row_ptr_.begin(), row_ptr_.end(), 0);
     }
 
+    void assign_sorted_rows(std::vector<offset_type>&& row_ptr,
+                            std::vector<index_type>&& columns,
+                            std::vector<T>&& values) {
+        if (finalized_) throw std::logic_error("Matrix finalized");
+        if (row_ptr.size() != (size_t)rows_ + 1 ||
+            columns.size() != values.size() || row_ptr.empty() ||
+            row_ptr.front() != 0 || row_ptr.back() != values.size() ||
+            values.size() > std::numeric_limits<offset_type>::max())
+            throw std::invalid_argument("Invalid sorted CSR storage");
+
+        for (size_t r = 0; r < (size_t)rows_; ++r) {
+            const size_t begin = row_ptr[r];
+            const size_t end = row_ptr[r + 1];
+            if (begin > end || end > columns.size())
+                throw std::invalid_argument("Invalid CSR row offsets");
+            for (size_t i = begin; i < end; ++i) {
+                if (columns[i] >= cols_ ||
+                    (i > begin && columns[i - 1] >= columns[i]))
+                    throw std::invalid_argument("CSR row is not strictly sorted");
+            }
+        }
+
+        row_ptr_ = std::move(row_ptr);
+        col_idx_ = std::move(columns);
+        values_ = std::move(values);
+        finalized_ = true;
+    }
+
 private:
     size_type rows_, cols_;
     bool finalized_;
     std::vector<T> values_;
-    std::vector<index_type> col_idx_, row_ptr_;
+    std::vector<index_type> col_idx_;
+    std::vector<offset_type> row_ptr_;
 };
 
 #endif // SPARSE_MATRIX_HPP

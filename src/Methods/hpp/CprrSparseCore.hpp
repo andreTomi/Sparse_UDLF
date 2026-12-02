@@ -4,6 +4,7 @@
 // Serial sparse CPRR kernels K1-K6, copied from the validated isolated port.
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -102,14 +103,35 @@ inline void k1_fillPos(SparseState& st) {
 }
 
 inline void insertion_sort_desc(float* a, uint32_t* rkrow, size_t length, uint32_t rk) {
-  for (size_t j = 1; j < length; ++j) {
-    const float keyA = a[j];
-    const uint32_t keyR = rkrow[j];
-    size_t i = j;
-    while (i > 0 && a[i - 1] < keyA) {
-      a[i] = a[i - 1]; rkrow[i] = rkrow[i - 1]; --i;
+  bool has_nan = false;
+  for (size_t i = 0; i < length; ++i) {
+    if (std::isnan(a[i])) {
+      has_nan = true;
+      break;
     }
-    a[i] = keyA; rkrow[i] = keyR;
+  }
+  if (has_nan || length <= 32) {
+    for (size_t j = 1; j < length; ++j) {
+      const float keyA = a[j];
+      const uint32_t keyR = rkrow[j];
+      size_t i = j;
+      while (i > 0 && a[i - 1] < keyA) {
+        a[i] = a[i - 1]; rkrow[i] = rkrow[i - 1]; --i;
+      }
+      a[i] = keyA; rkrow[i] = keyR;
+    }
+  } else {
+    thread_local std::vector<std::pair<float, uint32_t>> items;
+    items.resize(length);
+    for (size_t i = 0; i < length; ++i) {
+      items[i] = {a[i], rkrow[i]};
+    }
+    std::stable_sort(items.begin(), items.end(),
+                     [](const auto& x, const auto& y) { return x.first > y.first; });
+    for (size_t i = 0; i < length; ++i) {
+      a[i] = items[i].first;
+      rkrow[i] = items[i].second;
+    }
   }
   size_t self = 0;
   while (self < length && rkrow[self] != rk) ++self;

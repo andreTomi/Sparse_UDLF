@@ -88,6 +88,9 @@ public:
         return (blocks_.size() - 1) * ITEMS_PER_BLOCK + current_index_;
     }
 
+    size_t capacity_blocks() const { return blocks_.size(); }
+    size_t capacity_bytes() const { return blocks_.size() * BLOCK_SIZE_BYTES; }
+
 
     /**
      * @brief Copies all allocated items into a destination iterator.

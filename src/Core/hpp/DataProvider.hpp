@@ -39,7 +39,7 @@ class DataProvider : public Singleton<DataProvider> {
   uint32_t n{static_cast<uint32_t>(ConfigProvider::getInstance().getConfig().datasetSize)};
   uint32_t l{0};  // Initialize l as well
 
-  DataProvider() : rkLists(VirtualArray<uint32_t>::create(n, n, "rkLists.txt")) {}
+  DataProvider() : rkLists(VirtualArray<uint32_t>::create(n, 0, "rkLists.txt")) {}
 
   // Explicit destructor to ensure clean shutdown
   ~DataProvider() {

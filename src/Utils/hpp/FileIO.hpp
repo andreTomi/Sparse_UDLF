@@ -214,41 +214,6 @@ class FileIO {
     DataProvider &dp = DataProvider::getInstance();
     VirtualArray<uint32_t> &rkLists = dp.getRkLists();
     int l = rkLists.size() / n;
-    std::string inputFilepath = ConfigProvider::getInstance().getConfig().input->inputFile;
-
-    std::ifstream inputFile(inputFilepath);
-    if (!inputFile) {
-      throw std::runtime_error("Failed to open input file: " + inputFilepath);
-    }
-
-    std::vector<std::string> inputLines(n);
-    for (uint64_t i = 0; i < n; ++i) {
-      if (!std::getline(inputFile, inputLines[i])) {
-        throw std::runtime_error("Failed to read line " + std::to_string(i) + " from input file");
-      }
-    }
-    inputFile.close();
-
-    std::vector<std::string> outputLines(n);
-
-#pragma omp parallel for
-    for (uint64_t i = 0; i < n; ++i) {
-      std::string line;
-      line.reserve(n * 12);
-
-      // Fix #12: exactly L ids per line like the original UDLF (no input tail).
-      for (uint64_t j = 0; j < static_cast<uint64_t>(l); ++j) {
-        line += std::to_string(rkLists[i * static_cast<uint64_t>(l) + j]) + ' ';
-      }
-
-      if (!line.empty() && line.back() == ' ') {
-        line.back() = '\n';
-      } else {
-        line += '\n';
-      }
-
-      outputLines[i] = std::move(line);
-    }
 
     ensureParentDir(filepath);
     std::ofstream file(filepath, std::ios::binary);
@@ -260,12 +225,41 @@ class FileIO {
     std::string buffer;
     buffer.reserve(BUFFER_SIZE);
 
-    for (const auto &outputLine : outputLines) {
-      if (buffer.size() + outputLine.size() > BUFFER_SIZE) {
-        file.write(buffer.data(), buffer.size());
-        buffer.clear();
+    constexpr size_t BATCH_ROWS = 1024;
+    const size_t totalRows = static_cast<size_t>(n);
+
+    for (size_t start = 0; start < totalRows; start += BATCH_ROWS) {
+      const size_t end = std::min(start + BATCH_ROWS, totalRows);
+      const size_t batchCount = end - start;
+      std::vector<std::string> batchLines(batchCount);
+
+#pragma omp parallel for
+      for (size_t b = 0; b < batchCount; ++b) {
+        const uint64_t i = static_cast<uint64_t>(start + b);
+        std::string line;
+        line.reserve(static_cast<size_t>(l) * 12);
+
+        // Fix #12: exactly L ids per line like the original UDLF (no input tail).
+        for (uint64_t j = 0; j < static_cast<uint64_t>(l); ++j) {
+          line += std::to_string(rkLists[i * static_cast<uint64_t>(l) + j]) + ' ';
+        }
+
+        if (!line.empty() && line.back() == ' ') {
+          line.back() = '\n';
+        } else {
+          line += '\n';
+        }
+
+        batchLines[b] = std::move(line);
       }
-      buffer += outputLine;
+
+      for (const auto &outputLine : batchLines) {
+        if (buffer.size() + outputLine.size() > BUFFER_SIZE) {
+          file.write(buffer.data(), buffer.size());
+          buffer.clear();
+        }
+        buffer += outputLine;
+      }
     }
 
     if (!buffer.empty()) {

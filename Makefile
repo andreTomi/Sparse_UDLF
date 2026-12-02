@@ -4,6 +4,8 @@ CC        = g++
 # Vectorization and optimization flags
 VECTOR_FLAGS    = -march=native -mtune=native -mavx2 -mfma -msse4.2
 OPENMP_FLAGS    = -fopenmp
+# BFSTree uses OpenMP row-parallel kernels in builds with _OPENMP; OMP_NUM_THREADS
+# controls the team size. STRICT_FLAGS retains OPENMP_FLAGS for udlf-strict.
 FAST_MATH_FLAGS = -ffast-math -funsafe-math-optimizations -ffinite-math-only
 LOOP_FLAGS      = -funroll-loops -fprefetch-loop-arrays -floop-nest-optimize
 INLINE_FLAGS    = -finline-functions -finline-limit=300
@@ -264,6 +266,8 @@ test-rdpac:
 # holds only outside fast-math, so BFSTree ships behind the strict target
 # (`make udlf-strict` -> bin/udlf_strict) and refuses to run in bin/udlf.
 # The 1/12-thread cmp aborts make on any md5 drift across thread counts.
+# In OpenMP builds its row-parallel phases are enabled by default; OMP_NUM_THREADS
+# controls the team size (the recorded parity gate compares 1 and 12 threads).
 # Run from Source/: make test-bfstree
 test-bfstree:
 	$(CC) -std=gnu++23 -fsyntax-only -fopenmp -I./src -I./src/Config/hpp -I./src/Config/models -I./src/Core/hpp -I./src/Methods/hpp -I./src/Evaluation/hpp -I./src/Utils/hpp tests/check_bfstree_tu.cpp
@@ -283,23 +287,23 @@ test-bfstree:
 	cmp /tmp/bfstree_c_t1.out /tmp/bfstree_c_t12.out
 	OMP_WAIT_POLICY=PASSIVE bash tests/gate_bfstree.sh
 	# Compare the shipped core at every original checkpoint, not only Cf.
-	bash ../ports/BFSTree/k_b/build_kb.sh
-	for fixture in syn_n47 syn_tie48 syn_selfpos40 syn_dense24 syn_n64k1 real_brodatz_L200 real_corel5k_L200; do ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/$$fixture || exit $$?; done
-	for threads in 1 2 4 8; do for batch in 1 13 99999; do OMP_NUM_THREADS=$$threads ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_n47 --batch $$batch || exit $$?; done; done
+	bash ../ports/_algorithms/BFSTree/k_b/build_kb.sh
+	for fixture in syn_n47 syn_tie48 syn_selfpos40 syn_dense24 syn_n64k1 real_brodatz_L200 real_corel5k_L200; do ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/$$fixture || exit $$?; done
+	for threads in 1 2 4 8; do for batch in 1 13 99999; do OMP_NUM_THREADS=$$threads ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_n47 --batch $$batch || exit $$?; done; done
 	# Test-only compile-time mutants must fail at the intended shipped-core checkpoint.
-	@if ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_selfpos40 --mutation 1 > /tmp/bfstree_product_mut_1.log 2>&1; then echo "F1 mutant unexpectedly passed"; exit 1; fi
+	@if ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_selfpos40 --mutation 1 > /tmp/bfstree_product_mut_1.log 2>&1; then echo "F1 mutant unexpectedly passed"; exit 1; fi
 	grep -F "[FAIL] product C1_M" /tmp/bfstree_product_mut_1.log
 	@echo "  ok  : shipped-core mutation 1 detected at C1_M"
-	@if ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_n47 --mutation 2 > /tmp/bfstree_product_mut_2.log 2>&1; then echo "F5 mutant unexpectedly passed"; exit 1; fi
+	@if ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_n47 --mutation 2 > /tmp/bfstree_product_mut_2.log 2>&1; then echo "F5 mutant unexpectedly passed"; exit 1; fi
 	grep -F "[FAIL] product C4_W" /tmp/bfstree_product_mut_2.log
 	@echo "  ok  : shipped-core mutation 2 detected at C4_W"
-	@if ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_n47 --mutation 4 > /tmp/bfstree_product_mut_4.log 2>&1; then echo "F7 order mutant unexpectedly passed"; exit 1; fi
+	@if ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_n47 --mutation 4 > /tmp/bfstree_product_mut_4.log 2>&1; then echo "F7 order mutant unexpectedly passed"; exit 1; fi
 	grep -F "[FAIL] product C6_rc" /tmp/bfstree_product_mut_4.log
 	@echo "  ok  : shipped-core mutation 4 detected at C6_rc"
-	@if ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_n64k1 --mutation 6 > /tmp/bfstree_product_mut_6.log 2>&1; then echo "F7 zero-candidate mutant unexpectedly passed"; exit 1; fi
+	@if ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_n64k1 --mutation 6 > /tmp/bfstree_product_mut_6.log 2>&1; then echo "F7 zero-candidate mutant unexpectedly passed"; exit 1; fi
 	grep -F "[FAIL] product C6_rc" /tmp/bfstree_product_mut_6.log
 	@echo "  ok  : shipped-core mutation 6 detected at C6_rc"
-	@if ../ports/BFSTree/out/test_k_b --mode product --goldens ../ports/BFSTree/goldens/syn_tie48 --mutation 5 > /tmp/bfstree_product_mut_5.log 2>&1; then echo "F9 tie mutant unexpectedly passed"; exit 1; fi
+	@if ../ports/_algorithms/BFSTree/out/test_k_b --mode product --goldens ../ports/_algorithms/BFSTree/goldens/syn_tie48 --mutation 5 > /tmp/bfstree_product_mut_5.log 2>&1; then echo "F9 tie mutant unexpectedly passed"; exit 1; fi
 	grep -F "[FAIL] product Cf_lists" /tmp/bfstree_product_mut_5.log
 	@echo "  ok  : shipped-core mutation 5 detected at Cf_lists"
 	# K-c E2E do PRODUTO: bin/udlf_strict com UDL_METHOD=BFSTree precisa
@@ -308,7 +312,7 @@ test-bfstree:
 	# e bin/udlf (fast-math) precisa RECUSAR o metodo.
 	$(MAKE) udlf-strict
 	$(MAKE) udlf
-	bash ../ports/BFSTree/e2e_product.sh
+	bash ../ports/_algorithms/BFSTree/e2e_product.sh
 
 # RFE port: TU check + factory registration, parity gate against legacy pins,
 # corner cases, strict thread determinism (1/2/4/8/12), bench-level gates,
@@ -327,6 +331,12 @@ test-rfe:
 	# 3. Parity gate (BENCH regime: -O2 -ffp-contract=off)
 	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Core/hpp tests/test_rfe_parity.cpp -o /tmp/test_rfe_parity
 	/tmp/test_rfe_parity
+	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Core/hpp tests/test_rfe_core_bounded_gram.cpp -o /tmp/test_rfe_core_bounded_gram
+	/tmp/test_rfe_core_bounded_gram
+	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Core/hpp -I./tests tests/test_rfe_cc_parity.cpp -o /tmp/test_rfe_cc_parity_synthetic
+	/tmp/test_rfe_cc_parity_synthetic --synthetic-only
+	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Core/hpp -I./tests tests/test_rfe_cc_golden.cpp -o /tmp/test_rfe_cc_golden_synthetic
+	/tmp/test_rfe_cc_golden_synthetic --synthetic-only
 
 	# 4. Corner cases
 	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Core/hpp tests/test_rfe_corner.cpp -o /tmp/test_rfe_corner
@@ -340,10 +350,12 @@ test-rfe:
 	# 6. ASan+UBSan (parity + corner, 4 threads)
 	$(CC) -std=gnu++2b -O1 -g -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -I./src -I./src/Core/hpp tests/test_rfe_parity.cpp -o /tmp/test_rfe_parity_san
 	$(CC) -std=gnu++2b -O1 -g -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -I./src -I./src/Core/hpp tests/test_rfe_corner.cpp -o /tmp/test_rfe_corner_san
+	$(CC) -std=gnu++2b -O1 -g -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -I./src -I./src/Core/hpp tests/test_rfe_core_bounded_gram.cpp -o /tmp/test_rfe_core_bounded_gram_san
 	OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 /tmp/test_rfe_parity_san > /tmp/rfe_san1.out 2>&1 || { tail -30 /tmp/rfe_san1.out; exit 1; }
 	OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 /tmp/test_rfe_corner_san > /tmp/rfe_san2.out 2>&1 || { tail -30 /tmp/rfe_san2.out; exit 1; }
-	if grep -q -e "ERROR: AddressSanitizer" -e "runtime error:" /tmp/rfe_san1.out /tmp/rfe_san2.out; then \
-	  grep -a -m10 -e "ERROR: AddressSanitizer" -e "runtime error:" /tmp/rfe_san1.out /tmp/rfe_san2.out; exit 1; \
+	OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 /tmp/test_rfe_core_bounded_gram_san > /tmp/rfe_san3.out 2>&1 || { tail -30 /tmp/rfe_san3.out; exit 1; }
+	if grep -q -e "ERROR: AddressSanitizer" -e "runtime error:" /tmp/rfe_san1.out /tmp/rfe_san2.out /tmp/rfe_san3.out; then \
+	  grep -a -m10 -e "ERROR: AddressSanitizer" -e "runtime error:" /tmp/rfe_san1.out /tmp/rfe_san2.out /tmp/rfe_san3.out; exit 1; \
 	fi
 	@echo "=== RFE test-rfe: OK ==="
 

@@ -90,9 +90,9 @@ class Validator {
         {"PARAM_RFE_L", {400, {}, false}},
         {"PARAM_RFE_PA", {0.1, {}, false}},
         {"PARAM_RFE_TH_CC", {0.0, {}, false}},
-        // {"PARAM_RFE_PERFORM_CCS", {false, {}, false}},
-        // {"PARAM_RFE_RERANK_BY_EMB", {false, {}, false}},
-        // {"PARAM_RFE_EXPORT_EMBEDDINGS", {false, {}, false}},
+        {"PARAM_RFE_PERFORM_CCS", {false, {}, false}},
+        {"PARAM_RFE_RERANK_BY_EMB", {false, {}, false}},
+        {"PARAM_RFE_EXPORT_EMBEDDINGS", {false, {}, false}},
 
     };
     return rules;

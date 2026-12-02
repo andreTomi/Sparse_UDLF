@@ -22,6 +22,8 @@
  *     method -- but the method refuses to run);
  *   * at run time preprocess() THROWS unless this TU was compiled without
  *     fast-math. The strict target is `make udlf-strict` -> bin/udlf_strict;
+ *   * OpenMP-enabled builds parallelize independent rows by default;
+ *     OMP_NUM_THREADS controls the team size. Builds without OpenMP stay serial;
  *   * BFSTREE_ALLOW_FASTMATH=1 downgrades the refusal to a loud log line, and
  *     exists only to reproduce the divergence deliberately.
  * Residual gap (declared, not hidden): FMA contraction cannot be detected by a

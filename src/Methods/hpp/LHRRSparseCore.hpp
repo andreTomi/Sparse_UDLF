@@ -41,7 +41,7 @@ inline WType buildW(const uint32_t* rkLists, int n, int l) {
   for (int rk = 0; rk < n; ++rk) {
     W[rk].reserve(l);
     for (int pos = 0; pos < l; ++pos) {
-      const int img = static_cast<int>(rkLists[static_cast<long>(l) * rk + pos]);
+      const int img = static_cast<int>(rkLists[static_cast<size_t>(l) * rk + pos]);
       W[rk].push_back({img, static_cast<uint16_t>(pos),
                        static_cast<uint16_t>(l - pos)});
     }
@@ -98,13 +98,13 @@ inline void initial_sort_rankings(const WType& W, uint32_t* rkLists,
   std::vector<uint32_t> list(l);
   for (int rk = 0; rk < n; ++rk) {
     for (int j = 0; j < l; ++j) {
-      const int img = static_cast<int>(rkLists[static_cast<long>(l) * rk + j]);
+      const int img = static_cast<int>(rkLists[static_cast<size_t>(l) * rk + j]);
       scores[j] = initial_sort_score(W, rk, img);
       list[j] = static_cast<uint32_t>(img);
     }
     k2_sort(scores.data(), list.data(), l, rk);
     for (int j = 0; j < l; ++j)
-      rkLists[static_cast<long>(l) * rk + j] = list[j];
+      rkLists[static_cast<size_t>(l) * rk + j] = list[j];
   }
 }
 
@@ -128,7 +128,7 @@ inline void validate_input(const uint32_t* rkLists, int n, int l, int k, int t) 
   for (int r = 0; r < n; ++r) {
     bool has_self = false;
     for (int j = 0; j < l; ++j) {
-      const uint32_t value = rkLists[static_cast<long>(l) * r + j];
+      const uint32_t value = rkLists[static_cast<size_t>(l) * r + j];
       if (value >= static_cast<uint32_t>(n))
         throw std::runtime_error("LHRR_SPARSE: ranking id out of range at row " +
                                  std::to_string(r));
@@ -152,30 +152,27 @@ inline void fase_a(const uint32_t* rkLists, int n, int l, int k, HType& H,
   std::vector<double> tmp_h(n, 0.0);
   std::vector<float> tmp_c(n, 0.0f);
   std::vector<char> touched_h(n, 0);
-  std::vector<char> touched_c(n, 0);
   std::vector<int> order_h;
   std::vector<int> order_c;
 
   for (int img = 0; img < n; ++img) {
     for (int idx : order_h) tmp_h[idx] = 0.0;
     for (int idx : order_c) tmp_c[idx] = 0.0f;
+    for (int idx : order_h) touched_h[idx] = 0;
     order_h.clear();
     order_c.clear();
-    touched_h.assign(n, 0);
-    touched_c.assign(n, 0);
 
     tmp_h[img] = 1.0;
     touched_h[img] = 1;
     order_h.push_back(img);
     tmp_c[img] = 1.0f;
-    touched_c[img] = 1;
     order_c.push_back(img);
 
     for (int o = 0; o < k; ++o) {
-      const int imgo = static_cast<int>(rkLists[static_cast<long>(l) * img + o]);
+      const int imgo = static_cast<int>(rkLists[static_cast<size_t>(l) * img + o]);
       const double wO = weight_position(o + 1, k);
       for (int j = 0; j < k; ++j) {
-        const int imgj = static_cast<int>(rkLists[static_cast<long>(l) * imgo + j]);
+        const int imgj = static_cast<int>(rkLists[static_cast<size_t>(l) * imgo + j]);
         const double w = wO * weight_position(j + 1, k);
 
         if (!touched_h[imgj]) {
@@ -187,7 +184,6 @@ inline void fase_a(const uint32_t* rkLists, int n, int l, int k, HType& H,
         const float wf = static_cast<float>(w);
         if (tmp_c[imgj] == 0.0f && wf != 0.0f) order_c.push_back(imgj);
         tmp_c[imgj] += wf;
-        touched_c[imgj] = 1;
       }
     }
 
@@ -230,9 +226,9 @@ struct PhaseCScratch {
   std::vector<float> scratch_a;
 
   void init(int n, int l) {
-    acc.resize(n);
-    tmpA.resize(n);
-    tmpB.resize(n);
+    acc.assign(n, 0.0f);
+    tmpA.assign(n, 0.0f);
+    tmpB.assign(n, 0.0f);
     cand.reserve(l * 4);
     a1.resize(l);
     a2.reserve(l * 4);
@@ -268,11 +264,10 @@ inline void phase_c_row(int q, const HType& H, const CType& C,
                         const ConfidType& confid, const uint32_t* old_lists,
                         uint32_t* new_lists, int n, int l, int k,
                         PhaseCScratch& scratch) {
-  auto get_old = [&](long idx) -> uint32_t { return old_lists[idx]; };
-  std::fill(scratch.acc.begin(), scratch.acc.end(), 0.0f);
+  auto get_old = [&](size_t idx) -> uint32_t { return old_lists[idx]; };
   const int self_id = q;
   for (int j = 0; j < l; ++j)
-    scratch.acc[get_old(static_cast<long>(l) * q + j)] = 1.0f;
+    scratch.acc[get_old(static_cast<size_t>(l) * q + j)] = 1.0f;
   scratch.cand.clear();
 
   for (const auto& [o, v1] : R[q]) {
@@ -287,25 +282,25 @@ inline void phase_c_row(int q, const HType& H, const CType& C,
     }
   }
 
-  std::fill(scratch.tmpA.begin(), scratch.tmpA.end(), 0.0f);
   for (size_t i = 0; i < C[q].size(); ++i) scratch.tmpA[C[q][i]] = Cval[q][i];
   for (int j = 1; j < l; ++j) {
-    const uint32_t img = get_old(static_cast<long>(l) * q + j);
+    const uint32_t img = get_old(static_cast<size_t>(l) * q + j);
     double sim = 0.0;
     for (size_t o = 0; o < C[img].size(); ++o)
       sim += scratch.tmpA[C[img][o]] * Cval[img][o];
     scratch.acc[img] = static_cast<float>(static_cast<double>(scratch.acc[img]) * sim);
   }
+  for (size_t i = 0; i < C[q].size(); ++i) scratch.tmpA[C[q][i]] = 0.0f;
 
-  std::fill(scratch.tmpB.begin(), scratch.tmpB.end(), 0.0f);
   for (const auto& [o, v1] : R[q]) scratch.tmpB[o] = static_cast<float>(v1);
   for (int j = 1; j < l; ++j) {
-    const uint32_t img = get_old(static_cast<long>(l) * q + j);
+    const uint32_t img = get_old(static_cast<size_t>(l) * q + j);
     double sim = 0.0;
     for (size_t o = 0; o < C[img].size(); ++o)
       sim += scratch.tmpB[C[img][o]] * Cval[img][o];
     scratch.acc[img] = static_cast<float>(static_cast<double>(scratch.acc[img]) * sim);
   }
+  for (const auto& [o, v1] : R[q]) scratch.tmpB[o] = 0.0f;
 
   struct CandPair {
     int id;
@@ -320,11 +315,11 @@ inline void phase_c_row(int q, const HType& H, const CType& C,
   for (const auto& p : cand_pairs) scratch.cand.push_back(p.id);
 
   for (int j = 0; j < l; ++j) {
-    const uint32_t img = get_old(static_cast<long>(l) * q + j);
+    const uint32_t img = get_old(static_cast<size_t>(l) * q + j);
     scratch.scratch_a[j] = scratch.acc[img];
   }
   std::vector<uint32_t> list_work(l);
-  for (int j = 0; j < l; ++j) list_work[j] = get_old(static_cast<long>(l) * q + j);
+  for (int j = 0; j < l; ++j) list_work[j] = get_old(static_cast<size_t>(l) * q + j);
   k2_sort(scratch.scratch_a.data(), list_work.data(), l, self_id);
 
   for (int j = 0; j < l; ++j) scratch.a1[j] = scratch.acc[list_work[j]];
@@ -334,7 +329,11 @@ inline void phase_c_row(int q, const HType& H, const CType& C,
   const std::vector<uint32_t> output =
       k9_join_linear(list_work, scratch.cand, scratch.a1, scratch.a2);
   for (int j = 0; j < l; ++j)
-    new_lists[static_cast<long>(l) * q + j] = output[j];
+    new_lists[static_cast<size_t>(l) * q + j] = output[j];
+
+  for (int j = 0; j < l; ++j)
+    scratch.acc[get_old(static_cast<size_t>(l) * q + j)] = 0.0f;
+  for (int b : scratch.cand) scratch.acc[b] = 0.0f;
 }
 
 class Pipeline {
@@ -364,8 +363,10 @@ class Pipeline {
       throw std::runtime_error("LHRR_SPARSE: multiple threads requested without OpenMP support");
 #endif
     validate_input(rkLists.data(), n, l, k, t);
-    const WType W = buildW(rkLists.data(), n, l);
-    initial_sort(W);
+    {
+      const WType W = buildW(rkLists.data(), n, l);
+      initial_sort(W);
+    }
 
     for (int iter = 1; iter <= t; ++iter) {
       HType H;

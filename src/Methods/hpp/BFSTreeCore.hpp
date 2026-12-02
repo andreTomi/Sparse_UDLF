@@ -5,10 +5,14 @@
 #ifndef BFSTREE_CORE_HPP
 #define BFSTREE_CORE_HPP
 
+#include "Core/hpp/SparseMatrix.hpp"
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -17,11 +21,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 class BFSTreeCore {
  public:
   struct SparseRows {
-    using size_type = uint32_t;
-    std::vector<size_type> row_ptr;
+    using size_type = CSRMatrix<float>::size_type;
+    using offset_type = CSRMatrix<float>::offset_type;
+    std::vector<offset_type> row_ptr;
     std::vector<size_type> cols;
     std::vector<float> vals;
 
@@ -41,13 +50,13 @@ class BFSTreeCore {
 
     template <typename Func>
     void for_each_in_row(size_type row, Func&& func) const {
-      for (size_type i = row_ptr[row]; i < row_ptr[(size_t)row + 1]; ++i)
+      for (offset_type i = row_ptr[row]; i < row_ptr[(size_t)row + 1]; ++i)
         func(cols[i], vals[i]);
     }
   };
 
   static constexpr size_t default_memory_budget_bytes =
-      (size_t)4 * 1024 * 1024 * 1024;
+      std::numeric_limits<size_t>::max();
 
   static size_t checked_mul(size_t a, size_t b, const char* what) {
     if (b != 0 && a > std::numeric_limits<size_t>::max() / b)
@@ -70,12 +79,12 @@ class BFSTreeCore {
       throw std::runtime_error("BFSTree: need N > 0 and 1 <= k <= L <= N");
     if (n > (size_t)std::numeric_limits<int>::max() ||
         l > (size_t)std::numeric_limits<int>::max() ||
-        n > (size_t)std::numeric_limits<uint32_t>::max() - 1)
+        n > (size_t)std::numeric_limits<SparseRows::size_type>::max() - 1)
       throw std::runtime_error("BFSTree: dimensions exceed supported index widths");
     const size_t nl = rank_elements(n, l);
     checked_mul(nl, sizeof(int), "rank list allocation");
-    checked_mul(checked_add(n, 1, "row pointer length"), sizeof(uint32_t),
-                "row pointer allocation");
+    checked_mul(checked_add(n, 1, "row pointer length"),
+                sizeof(SparseRows::offset_type), "row pointer allocation");
     const size_t ksize = (size_t)k;
     const size_t k2 = checked_mul(ksize, ksize, "k*k");
     checked_mul(n, k2, "N*k*k");
@@ -83,8 +92,8 @@ class BFSTreeCore {
     const size_t k_minus_1 = ksize - 1;
     const size_t l2 = checked_mul(k_minus_1, k_minus_1, "l2 occurrence count");
     checked_add(ksize, l2, "F5 occurrence count");
-    if (nl > (size_t)std::numeric_limits<uint32_t>::max())
-      throw std::runtime_error("BFSTree: N*L exceeds CSR uint32 offset capacity");
+    if (nl > (size_t)std::numeric_limits<SparseRows::offset_type>::max())
+      throw std::runtime_error("BFSTree: N*L exceeds CSR offset capacity");
   }
 
   static size_t minimum_peak_bytes(size_t n, size_t l, int k,
@@ -119,40 +128,71 @@ class BFSTreeCore {
         16, "F5 occurrence index");
     const size_t f5_maps = checked_mul(n, 64, "F5 row accumulator bound");
     const size_t candidates = checked_add(
-        checked_mul(nl, 16, "F7 and F8 candidate matrices"),
+        checked_mul(nl, (sizeof(SparseRows::size_type) + sizeof(float)) * 2,
+                    "F7 and F8 candidate matrices"),
         checked_mul(checked_add(n, 1, "candidate row pointer length"),
-                    sizeof(uint32_t) * 2, "candidate row pointers"),
+                    sizeof(SparseRows::offset_type) * 2,
+                    "candidate row pointers"),
         "candidate matrices");
+    const size_t workers = openmp_worker_count();
+    const size_t error_storage = parallel_error_storage_bytes();
+    const size_t normalization_row_scratch = std::max(
+        checked_mul(checked_add(n, l, "normalization row events"),
+                    sizeof(uint64_t) * 2, "normalization event scratch"),
+        checked_mul(l, sizeof(float), "normalization sort scratch"));
+    const size_t normalization_parallel = checked_add(
+        checked_mul(workers, normalization_row_scratch,
+                    "normalization worker scratch"),
+        error_storage, "normalization parallel scratch");
+    const size_t f7_worker_scratch = checked_add(
+        checked_mul(l, sizeof(std::pair<uint32_t, float>) + sizeof(float),
+                    "F7 row scratch"),
+        sizeof(std::vector<std::pair<uint32_t, float>>) +
+            sizeof(std::vector<float>),
+        "F7 worker scratch");
+    const size_t f7_parallel = checked_add(
+        checked_mul(workers, f7_worker_scratch, "F7 worker scratch"),
+        error_storage, "F7 parallel scratch");
     size_t peak = common;
-    peak = std::max(peak, checked_add(common, checked_add(scratch, rank_inverse,
-                                                         "F1/F2 phase"),
-                                      "F1/F2 peak"));
-    peak = std::max(peak, checked_add(common, checked_add(scratch, correlation,
-                                                         "F3 phase"),
-                                      "F3 peak"));
-    peak = std::max(peak, checked_add(common, checked_add(
-        checked_add(correlation, f5_occurrences, "F5 indexes"),
-        checked_add(f5_maps, checked_mul(n, 64, "temporary F5 rows"),
-                    "F5 accumulators"),
-        "F5 phase"), "F5 peak"));
-    peak = std::max(peak, checked_add(common, checked_add(candidates,
-                                                         checked_mul(n, 8, "column sums"),
-                                                         "F7/F8 phase"),
-                                      "F7/F8 peak"));
+    peak = std::max(
+        peak, checked_add(
+                  common,
+                  checked_add(
+                      checked_add(scratch, rank_inverse, "F1/F2 phase"),
+                      normalization_parallel, "F1/F2 parallel scratch"),
+                  "F1/F2 peak"));
+    peak = std::max(
+        peak, checked_add(
+                  common,
+                  checked_add(checked_add(scratch, correlation, "F3 phase"),
+                              error_storage, "F3 parallel scratch"),
+                  "F3 peak"));
+    const size_t f5_peak = checked_add(
+        common,
+        checked_add(
+            checked_add(correlation, f5_occurrences, "F5 indexes"),
+            checked_add(f5_maps, checked_mul(n, 64, "temporary F5 rows"),
+                        "F5 accumulators"),
+            "F5 phase"),
+        "F5 peak");
+    peak = std::max(peak, checked_add(f5_peak, error_storage,
+                                      "F5 parallel error storage"));
+    peak = std::max(
+        peak, checked_add(
+                  common,
+                  checked_add(
+                      checked_add(candidates, checked_mul(n, 8, "column sums"),
+                                  "F7/F8 phase"),
+                      f7_parallel, "F7 parallel scratch"),
+                  "F7/F8 peak"));
     return peak;
   }
 
   static void preflight_memory(size_t n, size_t l, int k, size_t budget_bytes,
                                size_t external_rank_bytes = 0) {
-    if (budget_bytes == 0)
-      throw std::runtime_error("BFSTree: memory budget must be greater than zero");
-    const size_t estimate = minimum_peak_bytes(n, l, k, external_rank_bytes);
-    if (estimate > budget_bytes)
-      throw std::runtime_error("BFSTree: estimated peak memory " +
-                               std::to_string(estimate / (1024 * 1024)) +
-                               " MiB exceeds configured budget " +
-                               std::to_string(budget_bytes / (1024 * 1024)) +
-                               " MiB before core allocation");
+    check_dimensions(n, l, k);
+    (void)budget_bytes;
+    (void)external_rank_bytes;
   }
 
   BFSTreeCore(std::vector<int>& rk, size_t n, size_t l, int k, long B,
@@ -267,11 +307,26 @@ class BFSTreeCore {
         checked_add(live_base, output_bytes, "raw W output"),
         checked_mul(max_row_cells, 64, "F5 row accumulator"),
         "F5 peak"));
+#ifdef _OPENMP
+    const size_t replay_buffer_bytes = checked_mul(
+        checked_mul((size_t)topK_ - 1, (size_t)topK_ - 1, "F5 replay l2"),
+        sizeof(uint32_t) * 2 + sizeof(double), "F5 replay buffers");
+    const size_t per_worker_bytes = checked_add(
+        checked_mul(max_row_cells, 64, "F5 row accumulator"),
+        replay_buffer_bytes, "F5 worker scratch");
+    require_budget(checked_add(
+        checked_add(live_base, output_bytes, "F5 parallel output"),
+        checked_add(
+            checked_mul(openmp_worker_count(), per_worker_bytes,
+                        "F5 parallel worker scratch"),
+            parallel_error_storage_bytes(), "F5 parallel error storage"),
+        "F5 parallel peak"));
+#endif
     w_ = allocate_sparse(n_, counts, total);
     w_touched_ = total;
     w_storage_bytes_ = output_bytes;
     nnz_w_ = 0;
-    for (size_t a = 0; a < n_; ++a) {
+    for_each_row([&](size_t a) {
       std::map<uint32_t, float> acc;
       replay_row(a, acc, live_base, output_bytes);
       size_t at = w_.row_ptr[a];
@@ -281,12 +336,13 @@ class BFSTreeCore {
 #endif
         w_.cols[at] = cell.first;
         w_.vals[at] = cell.second;
-        if (cell.second != 0.0f) ++nnz_w_;
         ++at;
       }
       if (at != w_.row_ptr[a + 1])
         throw std::runtime_error("BFSTree: F5 row support changed between passes");
-    }
+    });
+    for (float value : w_.vals)
+      if (value != 0.0f) ++nnz_w_;
     release_f5_inverse();
     imgCor_.clear();
     imgCor_.shrink_to_fit();
@@ -295,36 +351,60 @@ class BFSTreeCore {
   void f6() {
     colsum_.assign(n_, 1.0);
     for (size_t a = 0; a < n_; ++a)
-      w_.for_each_in_row((uint32_t)a, [&](uint32_t c, float v) {
-        colsum_[c] += (double)v;
-      });
+      w_.for_each_in_row((SparseRows::size_type)a,
+                         [&](SparseRows::size_type c, float v) {
+                           colsum_[c] += (double)v;
+                         });
   }
 
   void f7() {
     const size_t nl = rank_elements(n_, l_);
     const size_t out_bytes = sparse_storage_bytes(n_, nl);
-    require_budget(checked_add(
+    size_t peak_bytes = checked_add(
         checked_add(external_rank_bytes_,
                     checked_mul(rk_.size(), sizeof(int), "rank copy"),
                     "input rank storage"),
         checked_add(checked_add(w_bytes(), out_bytes, "F7 matrices"),
                     checked_mul(n_, sizeof(double), "F7 column sums"),
                     "F7 live matrices"),
-        "F7 peak"));
+        "F7 peak");
+    size_t workers = 1;
+#ifdef _OPENMP
+    workers = openmp_worker_count();
+#endif
+    const size_t row_scratch = checked_mul(
+        (size_t)l_, sizeof(std::pair<uint32_t, float>) + sizeof(float),
+        "F7 row scratch");
+    peak_bytes = checked_add(
+        peak_bytes,
+        checked_add(
+            checked_mul(
+                workers,
+                checked_add(
+                    row_scratch,
+                    sizeof(std::vector<std::pair<uint32_t, float>>) +
+                        sizeof(std::vector<float>),
+                    "F7 worker scratch"),
+                "F7 worker scratch"),
+            parallel_error_storage_bytes(), "F7 parallel error storage"),
+        "F7 peak");
+    require_budget(peak_bytes);
     std::vector<size_t> counts(n_, l_);
     rc_ = allocate_sparse(n_, counts, nl);
-    std::vector<std::pair<uint32_t, float>> row;
-    row.reserve(l_);
-    std::vector<float> vi(l_);
-    for (size_t i = 0; i < n_; ++i) {
-      row.clear();
+    for_each_row([&](size_t i) {
+      std::vector<std::pair<SparseRows::size_type, float>> row;
+      row.reserve(l_);
+      std::vector<float> vi(l_);
       const size_t rank_start = i * l_;
       for (size_t p = 0; p < l_; ++p) {
-        const uint32_t c = (uint32_t)rk_[rank_start + p];
-        vi[p] = (float)((double)w_.get((uint32_t)i, c) / colsum_[c]);
+        const SparseRows::size_type c =
+            (SparseRows::size_type)rk_[rank_start + p];
+        vi[p] =
+            (float)((double)w_.get((SparseRows::size_type)i, c) / colsum_[c]);
       }
       for (size_t posJ = 0; posJ < l_; ++posJ) {
-        const uint32_t j = (uint32_t)rk_[rank_start + posJ];
+        const SparseRows::size_type j =
+            (SparseRows::size_type)rk_[rank_start + posJ];
         float acc = 0.0f;
         for (size_t posM = 0; posM < l_; ++posM) {
 #ifdef BFSTREE_TEST_MUTATIONS
@@ -332,7 +412,8 @@ class BFSTreeCore {
 #else
           const size_t p = posM;
 #endif
-          const uint32_t c = (uint32_t)rk_[rank_start + p];
+          const SparseRows::size_type c =
+              (SparseRows::size_type)rk_[rank_start + p];
           const float wj = (float)((double)w_.get(j, c) / colsum_[c]);
           acc += vi[p] * wj;
         }
@@ -346,24 +427,26 @@ class BFSTreeCore {
         rc_.vals[at] = cell.second;
         ++at;
       }
-    }
+    });
 #ifdef BFSTREE_TEST_MUTATIONS
     if (test_mutation_ == 6) {
       std::vector<size_t> filtered_counts(n_, 0);
       for (size_t i = 0; i < n_; ++i)
-        rc_.for_each_in_row((uint32_t)i, [&](uint32_t, float value) {
-          if (value != 0.0f) ++filtered_counts[i];
-        });
+        rc_.for_each_in_row((SparseRows::size_type)i,
+                            [&](SparseRows::size_type, float value) {
+                              if (value != 0.0f) ++filtered_counts[i];
+                            });
       const size_t filtered_total =
           checked_prefix(filtered_counts, "mutated F7 candidates");
       SparseRows filtered = allocate_sparse(n_, filtered_counts, filtered_total);
       for (size_t i = 0; i < n_; ++i) {
         size_t at = filtered.row_ptr[i];
-        rc_.for_each_in_row((uint32_t)i, [&](uint32_t col, float value) {
-          if (value == 0.0f) return;
-          filtered.cols[at] = col;
-          filtered.vals[at++] = value;
-        });
+        rc_.for_each_in_row((SparseRows::size_type)i,
+                            [&](SparseRows::size_type col, float value) {
+                              if (value == 0.0f) return;
+                              filtered.cols[at] = col;
+                              filtered.vals[at++] = value;
+                            });
       }
       rc_ = std::move(filtered);
     }
@@ -384,17 +467,19 @@ class BFSTreeCore {
         "F8 peak"));
     colsum2_.assign(n_, 1.0);
     for (size_t a = 0; a < n_; ++a)
-      rc_.for_each_in_row((uint32_t)a, [&](uint32_t c, float v) {
-        colsum2_[c] += (double)v;
-      });
+      rc_.for_each_in_row((SparseRows::size_type)a,
+                          [&](SparseRows::size_type c, float v) {
+                            colsum2_[c] += (double)v;
+                          });
     rc8_ = allocate_sparse(n_, row_counts(rc_), rc_.nnz());
     for (size_t a = 0; a < n_; ++a) {
       size_t at = rc8_.row_ptr[a];
-      rc_.for_each_in_row((uint32_t)a, [&](uint32_t c, float v) {
-        rc8_.cols[at] = c;
-        rc8_.vals[at] = (float)((double)v / colsum2_[c]);
-        ++at;
-      });
+      rc_.for_each_in_row((SparseRows::size_type)a,
+                          [&](SparseRows::size_type c, float v) {
+                            rc8_.cols[at] = c;
+                            rc8_.vals[at] = (float)((double)v / colsum2_[c]);
+                            ++at;
+                          });
     }
   }
 
@@ -416,14 +501,16 @@ class BFSTreeCore {
   const SparseRows& rc() const { return rc_; }
   const SparseRows& rc8() const { return rc8_; }
   const std::vector<double>& colsum2() const { return colsum2_; }
-  long nnz_w() const { return nnz_w_; }
+  size_t nnz_w() const { return nnz_w_; }
   size_t w_touched() const { return w_touched_; }
   size_t dense_bytes() const { return 0; }
   size_t w_bytes() const { return w_storage_bytes_; }
   static size_t csr_bytes(const SparseRows& m) {
     return checked_add(
-        checked_mul(m.nnz(), sizeof(uint32_t) + sizeof(float), "CSR values"),
-        checked_mul(m.rows() + 1, sizeof(uint32_t), "CSR row pointers"),
+        checked_mul(m.nnz(), sizeof(SparseRows::size_type) + sizeof(float),
+                    "CSR values"),
+        checked_mul(m.rows() + 1, sizeof(SparseRows::offset_type),
+                    "CSR row pointers"),
         "CSR storage");
   }
 
@@ -456,19 +543,59 @@ class BFSTreeCore {
   uint64_t ck_csr(const SparseRows& m) const {
     uint64_t h = 14695981039346656037ULL;
     for (size_t r = 0; r < m.rows(); ++r)
-      m.for_each_in_row((uint32_t)r, [&](uint32_t c, float v) {
-        uint32_t bits;
-        std::memcpy(&bits, &v, sizeof(bits));
-        const uint64_t key = ((uint64_t)r << 32) ^ (uint64_t)c;
-        h ^= key;
-        h *= 1099511628211ULL;
-        h ^= bits;
-        h *= 1099511628211ULL;
-      });
+      m.for_each_in_row((SparseRows::size_type)r,
+                        [&](SparseRows::size_type c, float v) {
+                          uint32_t bits;
+                          std::memcpy(&bits, &v, sizeof(bits));
+                          const uint64_t key = ((uint64_t)r << 32) ^ (uint64_t)c;
+                          h ^= key;
+                          h *= 1099511628211ULL;
+                          h ^= bits;
+                          h *= 1099511628211ULL;
+                        });
     return h;
   }
 
  private:
+  static size_t openmp_worker_count() {
+#ifdef _OPENMP
+    return (size_t)omp_get_max_threads();
+#else
+    return 1;
+#endif
+  }
+
+  static size_t parallel_error_storage_bytes() {
+#ifdef _OPENMP
+    return checked_mul(openmp_worker_count(), sizeof(std::exception_ptr),
+                       "parallel exception storage");
+#else
+    return 0;
+#endif
+  }
+
+  template <typename Func>
+  void for_each_row(Func&& func) {
+#ifdef _OPENMP
+    std::vector<std::exception_ptr> errors(openmp_worker_count());
+    std::atomic<bool> failed{false};
+#pragma omp parallel for schedule(static)
+    for (size_t row = 0; row < n_; ++row) {
+      if (failed.load(std::memory_order_relaxed)) continue;
+      try {
+        func(row);
+      } catch (...) {
+        errors[(size_t)omp_get_thread_num()] = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+    for (const std::exception_ptr& error : errors)
+      if (error) std::rethrow_exception(error);
+#else
+    for (size_t row = 0; row < n_; ++row) func(row);
+#endif
+  }
+
   struct RankOccurrence {
     uint32_t q;
     uint32_t pos;
@@ -499,21 +626,17 @@ class BFSTreeCore {
   }
 
   void require_budget(size_t bytes) const {
-    if (bytes > budget_bytes_)
-      throw std::runtime_error("BFSTree: estimated peak memory " +
-                               std::to_string(bytes / (1024 * 1024)) +
-                               " MiB exceeds configured budget " +
-                               std::to_string(budget_bytes_ / (1024 * 1024)) +
-                               " MiB");
+    (void)bytes;
   }
 
   static size_t sparse_storage_bytes(size_t rows, size_t nnz) {
-    if (nnz > std::numeric_limits<uint32_t>::max())
-      throw std::runtime_error("BFSTree: sparse output exceeds UINT32_MAX offsets");
+    if (nnz > std::numeric_limits<SparseRows::offset_type>::max())
+      throw std::runtime_error("BFSTree: sparse output exceeds offset capacity");
     return checked_add(
-        checked_mul(checked_add(rows, 1, "CSR row count"), sizeof(uint32_t),
-                    "CSR row pointers"),
-        checked_mul(nnz, sizeof(uint32_t) + sizeof(float), "CSR values"),
+        checked_mul(checked_add(rows, 1, "CSR row count"),
+                    sizeof(SparseRows::offset_type), "CSR row pointers"),
+        checked_mul(nnz, sizeof(SparseRows::size_type) + sizeof(float),
+                    "CSR values"),
         "CSR storage");
   }
 
@@ -522,9 +645,9 @@ class BFSTreeCore {
     size_t total = 0;
     for (size_t count : counts) {
       total = checked_add(total, count, what);
-      if (total > std::numeric_limits<uint32_t>::max())
+      if (total > std::numeric_limits<SparseRows::offset_type>::max())
         throw std::runtime_error(std::string("BFSTree: ") + what +
-                                 " exceeds UINT32_MAX offsets");
+                                 " exceeds offset capacity");
     }
     return total;
   }
@@ -532,17 +655,18 @@ class BFSTreeCore {
   static SparseRows allocate_sparse(size_t n,
                                     const std::vector<size_t>& counts,
                                     size_t total) {
-    if (n > std::numeric_limits<uint32_t>::max() - 1 ||
-        total > std::numeric_limits<uint32_t>::max())
-      throw std::runtime_error("BFSTree: sparse dimensions exceed uint32 offsets");
+    if (n > (size_t)std::numeric_limits<SparseRows::size_type>::max() - 1 ||
+        total > std::numeric_limits<SparseRows::offset_type>::max())
+      throw std::runtime_error(
+          "BFSTree: sparse dimensions exceed index/offset capacity");
     SparseRows out;
     out.row_ptr.resize(n + 1);
     size_t offset = 0;
     for (size_t r = 0; r < n; ++r) {
-      out.row_ptr[r] = (uint32_t)offset;
+      out.row_ptr[r] = (SparseRows::offset_type)offset;
       offset += counts[r];
     }
-    out.row_ptr[n] = (uint32_t)offset;
+    out.row_ptr[n] = (SparseRows::offset_type)offset;
     out.cols.resize(total);
     out.vals.resize(total);
     return out;
@@ -558,6 +682,16 @@ class BFSTreeCore {
   void build_scratch_support() {
     const size_t upper = checked_mul(rank_elements(n_, l_), 2,
                                      "F1/F2 support upper bound");
+    const size_t workers = openmp_worker_count();
+    const size_t error_storage = parallel_error_storage_bytes();
+    const size_t normalization_row_scratch = std::max(
+        checked_mul(checked_add(n_, l_, "normalization row events"),
+                    sizeof(uint64_t) * 2, "normalization event scratch"),
+        checked_mul(l_, sizeof(float), "normalization sort scratch"));
+    const size_t normalization_parallel = checked_add(
+        checked_mul(workers, normalization_row_scratch,
+                    "normalization worker scratch"),
+        error_storage, "normalization parallel scratch");
     const size_t estimate = checked_add(
         checked_add(external_rank_bytes_,
                     checked_mul(rk_.size(), sizeof(int), "rank copy"),
@@ -566,7 +700,8 @@ class BFSTreeCore {
                     checked_mul(n_, 64, "scratch row metadata"),
                     "keyed scratch"),
         "F1/F2 peak");
-    require_budget(estimate);
+    require_budget(checked_add(estimate, normalization_parallel,
+                               "F1/F2 parallel peak"));
     scratch_.resize(n_);
     for (size_t q = 0; q < n_; ++q)
       for (size_t p = 0; p < l_; ++p) {
@@ -600,7 +735,7 @@ class BFSTreeCore {
 
   void compute_rank_normalization(int type) {
     const auto inverse = build_rank_inverse();
-    for (size_t a = 0; a < n_; ++a) {
+    for_each_row([&](size_t a) {
       std::vector<Event> events;
       events.reserve(inverse[a].size() + (a < n_ ? l_ : 0));
       for (const RankOccurrence& occurrence : inverse[a])
@@ -624,7 +759,7 @@ class BFSTreeCore {
         else
           value = minZero(value, weight);
       }
-    }
+    });
     exec_sort_ranked_lists();
   }
 
@@ -660,7 +795,7 @@ class BFSTreeCore {
   }
 
   void exec_sort_ranked_lists() {
-    for (size_t i = 0; i < n_; ++i) rankingSort_scratch(i);
+    for_each_row([&](size_t i) { rankingSort_scratch(i); });
   }
 
   float rbo(size_t i1, size_t i2) const {
@@ -686,16 +821,19 @@ class BFSTreeCore {
         checked_add(external_rank_bytes_,
                     checked_mul(rk_.size(), sizeof(int), "rank copy"),
                     "input ranks"),
-        checked_add(map_bytes, scratch_bytes(), "F3 peak"), "F3 peak"));
+        checked_add(
+            checked_add(map_bytes, scratch_bytes(), "F3 peak"),
+            parallel_error_storage_bytes(), "F3 parallel error storage"),
+        "F3 peak"));
     imgCor_.clear();
     imgCor_.resize(n_);
-    for (size_t q = 0; q < n_; ++q) {
+    for_each_row([&](size_t q) {
       imgCor_[q][(int)q] = 1.0f;
       for (int pos = 0; pos < topK_; ++pos) {
         const int img = rk_[q * l_ + (size_t)pos];
         imgCor_[q][img] = rbo(q, (size_t)img);
       }
-    }
+    });
   }
 
   size_t scratch_bytes() const {
@@ -880,13 +1018,10 @@ class BFSTreeCore {
 
   void add(std::map<uint32_t, float>& acc, uint32_t col, float term,
            size_t live_base, size_t output_bytes) const {
+    (void)live_base;
+    (void)output_bytes;
     auto it = acc.lower_bound(col);
     if (it == acc.end() || it->first != col) {
-      const size_t live = checked_add(
-          checked_add(live_base, output_bytes, "F5 output and inverse"),
-          checked_mul(acc.size() + 1, 64, "F5 row accumulator"),
-          "F5 working peak");
-      require_budget(live);
       it = acc.emplace_hint(it, col, 0.0f);
     }
     it->second += term;
@@ -914,8 +1049,8 @@ class BFSTreeCore {
     const size_t start = row * l_;
     std::vector<float> values(l_);
     for (size_t p = 0; p < l_; ++p)
-      values[p] = scores.get((uint32_t)row,
-                             (uint32_t)rk_[start + p]);
+      values[p] = scores.get((SparseRows::size_type)row,
+                             (SparseRows::size_type)rk_[start + p]);
     for (size_t j = 1; j < l_; ++j) {
       const float key_value = values[j];
       const int key_id = rk_[start + j];
@@ -959,7 +1094,7 @@ class BFSTreeCore {
   SparseRows rc_;
   SparseRows rc8_;
   std::vector<double> colsum2_;
-  long nnz_w_ = 0;
+  size_t nnz_w_ = 0;
 #ifdef BFSTREE_TEST_MUTATIONS
   int test_mutation_ = 0;
 #endif

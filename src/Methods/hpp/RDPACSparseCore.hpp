@@ -76,6 +76,7 @@ class RDPACSparseCore {
     fill_and_sort();
     build_inv();
     notify(hook, "post_fill");
+    fill_ = Mat{};
 
     // W-hoist (15x -> 1x): W is a pure function of rk_ (frozen while the
     // loop runs) and p/k_end, so the dense loop's clean+generate+normalize
@@ -124,7 +125,7 @@ class RDPACSparseCore {
   size_type width() const { return width_; }
   int k_start() const { return k_start_; }
   int k_end() const { return k_end_; }
-  size_type fill_nnz() const { return fill_.nnz(); }
+  size_type fill_nnz() const { return fill_nnz_; }
   size_type nonzero_count() const { return nonzero_count_; }
 
   int rk(size_type row, size_type pos) const { return rk_[index(row, pos)]; }
@@ -257,6 +258,7 @@ class RDPACSparseCore {
       }
     }
     Mat::build_from_partial_results(fill_, allocators, ranges);
+    fill_nnz_ = fill_.nnz();
     // copyingMatrixWToDBL after the fill is a no-op under zero-init (all
     // pl-pow terms are >= 0), so nothing is replicated here.
     sort_rows(false);
@@ -301,6 +303,7 @@ class RDPACSparseCore {
                 std::vector<int>& cols) {
     scores.resize(width_);
     cols.resize(width_);
+    bool has_nan = false;
     for (size_type pos = 0; pos < width_; ++pos) {
       const int col = rk_[index(row, pos)];
       cols[pos] = col;
@@ -308,19 +311,36 @@ class RDPACSparseCore {
                         ? prod_[index(row, pos)]
                         : fill_.get(static_cast<MatRow>(row),
                                     static_cast<MatCol>(col));
+      if (std::isnan(scores[pos])) has_nan = true;
     }
 
-    for (size_t j = 1; j < width_; ++j) {
-      const float key_a = scores[j];
-      const int key_r = cols[j];
-      size_t i = j;
-      while (i > 0 && scores[i - 1] < key_a) {
-        scores[i] = scores[i - 1];
-        cols[i] = cols[i - 1];
-        --i;
+    if (has_nan) {
+      for (size_t j = 1; j < width_; ++j) {
+        const float key_a = scores[j];
+        const int key_r = cols[j];
+        size_t i = j;
+        while (i > 0 && scores[i - 1] < key_a) {
+          scores[i] = scores[i - 1];
+          cols[i] = cols[i - 1];
+          --i;
+        }
+        scores[i] = key_a;
+        cols[i] = key_r;
       }
-      scores[i] = key_a;
-      cols[i] = key_r;
+    } else {
+      thread_local std::vector<std::pair<float, int>> items;
+      items.resize(width_);
+      for (size_type pos = 0; pos < width_; ++pos) {
+        items[pos] = {scores[pos], cols[pos]};
+      }
+      std::stable_sort(items.begin(), items.end(),
+                       [](const auto& a, const auto& b) {
+                         return a.first > b.first;
+                       });
+      for (size_type pos = 0; pos < width_; ++pos) {
+        scores[pos] = items[pos].first;
+        cols[pos] = items[pos].second;
+      }
     }
 
     size_t query = 0;
@@ -590,6 +610,7 @@ class RDPACSparseCore {
   std::vector<std::vector<uint32_t>> nonzero_;
   std::vector<std::vector<uint32_t>> nz_pos_;
   size_type nonzero_count_{0};
+  size_type fill_nnz_ = 0;
   Mat fill_;
   std::vector<std::vector<std::pair<int, uint32_t>>> inv_;
   std::vector<float> tmp_col_;

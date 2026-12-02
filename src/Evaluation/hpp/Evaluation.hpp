@@ -3,6 +3,7 @@
 
 #include <omp.h>
 
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -22,6 +23,9 @@ class IEvaluationStrategy {
   DataProvider& dataProvider = DataProvider::getInstance();
   int n = dataProvider.getN();
   VirtualArray<uint32_t>* rkLists = &dataProvider.getRkLists();
+  size_t stride = (n > 0 && rkLists->cols() > 0)
+                      ? rkLists->cols()
+                      : (n > 0 ? rkLists->size() / static_cast<size_t>(n) : static_cast<size_t>(n));
   const std::vector<uint32_t>& imageIds = dataProvider.getImageIds();
   const std::map<uint32_t, uint32_t>& classSizes = dataProvider.getClassIdSizes();
 };
@@ -35,7 +39,7 @@ class PrecisionStrategy : public IEvaluationStrategy {
 
     for (int i = 0; i < n; i++) {
       const uint32_t queryClassId = imageIds[i];
-      const size_t rowOffset = static_cast<size_t>(i) * n;
+      const size_t rowOffset = static_cast<size_t>(i) * stride;
 
       for (int j = 0; j < k; j++) {
         const size_t matrixIndex = rowOffset + j;
@@ -67,7 +71,7 @@ class RecallStrategy : public IEvaluationStrategy {
       size_t queriesInClass = 0;
       for (int i = 0; i < n; i++) {
         if (imageIds[i] != classId) continue;
-        const size_t rowOffset = static_cast<size_t>(i) * n;
+        const size_t rowOffset = static_cast<size_t>(i) * stride;
         uint32_t relevantRetrieved = 0;
         for (int j = 0; j < k; j++) {
           const uint32_t retrievedIndex = (*rkLists)[rowOffset + j];
@@ -99,7 +103,7 @@ class MAPStrategy : public IEvaluationStrategy {
       if (it == classSizes.end() || it->second == 0) continue;
 
       const uint32_t relevantTotal = it->second;
-      const size_t rowOffset = static_cast<size_t>(i) * n;
+      const size_t rowOffset = static_cast<size_t>(i) * stride;
       float sumPrecision = 0.0f;
       uint32_t relevantRetrieved = 0;
 
@@ -154,13 +158,34 @@ class Evaluation {
       return;
     }
 
+    size_t evalStride = 0;
+    if (config.evaluation->computePrecisions) {
+      for (int k : config.evaluation->precisionsToCompute) {
+        if (k > 0) evalStride = std::max(evalStride, static_cast<size_t>(k));
+      }
+    }
+    if (config.evaluation->computeRecall) {
+      for (int k : config.evaluation->recallsToCompute) {
+        if (k > 0) evalStride = std::max(evalStride, static_cast<size_t>(k));
+      }
+    }
+    if (config.evaluation->computeMap) {
+      const int l = dataProvider.getL();
+      if (l > 0) evalStride = std::max(evalStride, static_cast<size_t>(l));
+    }
+    if (evalStride == 0) {
+      const int l = dataProvider.getL();
+      evalStride = (l > 0) ? static_cast<size_t>(l) : static_cast<size_t>(n);
+    }
+    evalStride = std::min(evalStride, static_cast<size_t>(n));
+
     std::cout << "[Evaluation] Loading ranked lists for effectiveness evaluation...\n";
 
-    rkLists->assignFromTextFile(inputFile, n, n);
+    rkLists->assignFromTextFile(inputFile, n, evalStride);
     std::cout << "[Evaluation] Evaluating effectiveness before reranking...\n";
     evaluateEffectiveness(precBefore, recBefore, mapBefore, "BEFORE RERANKING");
 
-    rkLists->assignFromTextFile(outputFile, n, n);
+    rkLists->assignFromTextFile(outputFile, n, evalStride);
     std::cout << "[Evaluation] Evaluating effectiveness after reranking...\n";
     evaluateEffectiveness(precAfter, recAfter, mapAfter, "AFTER RERANKING");
   }

@@ -79,6 +79,17 @@ class VirtualArray {
   }
 #endif
 
+  void ensureCapacity(size_t rows, size_t cols) {
+#if defined(VIRTUAL_ARRAY_PURE_MMAP)
+    const bool needsAlloc = (_rows != rows || _cols != cols || _base == nullptr);
+#else
+    const bool needsAlloc = (_rows != rows || _cols != cols || _data == nullptr);
+#endif
+    if (!needsAlloc) return;
+    release();
+    allocate(rows, cols);
+  }
+
   void assign(T value, size_t n, size_t l) {
     if (n * l > _rows * _cols) {
       throw std::out_of_range("Requested size exceeds allocated size");
@@ -98,30 +109,37 @@ class VirtualArray {
   }
 
   void assignFromTextFile(const std::string& infile, size_t n, size_t l) {
+    ensureCapacity(n, l);
+
     std::ifstream file(infile);
     if (!file) throw std::runtime_error("Failed to open input file");
-
-    std::vector<std::string> lines(n);
-    for (size_t i = 0; i < n; ++i) {
-      if (!std::getline(file, lines[i]))
-        throw std::runtime_error("Not enough lines in file");
-    }
 
     std::cout << "\tAssigning from text file: " << infile << " with " << n
               << " rows and " << l << " max columns\n";
 
-    // Vector to store the number of columns read per row
-    std::vector<size_t> cols_per_row(n, 0);
+    constexpr size_t BATCH_LINES = 1024;
+    std::vector<std::string> batch;
+    batch.reserve(BATCH_LINES);
+    std::vector<size_t> cols_per_row(BATCH_LINES, 0);
+
+    size_t total_elements = 0;
+    for (size_t row_start = 0; row_start < n; row_start += BATCH_LINES) {
+      const size_t batch_count = std::min(BATCH_LINES, n - row_start);
+      batch.resize(batch_count);
+      for (size_t b = 0; b < batch_count; ++b) {
+        if (!std::getline(file, batch[b])) {
+          throw std::runtime_error("Not enough lines in file");
+        }
+      }
 
 #pragma omp parallel for
-    for (size_t i = 0; i < n; ++i) {
-      cols_per_row[i] = processLine(lines[i], i, l);
-    }
+      for (size_t b = 0; b < batch_count; ++b) {
+        cols_per_row[b] = processLine(batch[b], row_start + b, l);
+      }
 
-    // Calculate total size based on actual columns read
-    size_t total_elements = 0;
-    for (size_t i = 0; i < n; ++i) {
-      total_elements += cols_per_row[i];
+      for (size_t b = 0; b < batch_count; ++b) {
+        total_elements += cols_per_row[b];
+      }
     }
 
     _size = total_elements;
@@ -163,20 +181,27 @@ class VirtualArray {
       (void)dummy;  // Suppress unused variable warning
     }
   }
+#endif
 
   size_t rows() const { return _rows; }
   size_t cols() const { return _cols; }
   size_t totalBytes() const { return _totalBytes; }
-#endif
   size_t size() const { return _size; }
 
   ~VirtualArray() {
+    release();
+  }
+
+ private:
+  void release() {
 #if defined(VIRTUAL_ARRAY_PURE_MMAP)
     if (_base != nullptr && _base != MAP_FAILED) {
       ::munmap(_base, _totalBytes);
     }
+    _base = nullptr;
     if (fd >= 0) {
       ::close(fd);
+      fd = -1;
       if (!_backing_file.empty()) {
         ::unlink(_backing_file.c_str());
       }
@@ -185,29 +210,53 @@ class VirtualArray {
 #ifdef VIRTUAL_ARRAY_FULL_MEMORY
     if (_data != nullptr) {
       std::free(_data);
+      _data = nullptr;
     }
 #endif
+    _totalBytes = 0;
+    _size = 0;
   }
 
- private:
+  void allocate(size_t rows, size_t cols) {
+    _rows = rows;
+    _cols = cols;
+    _size = 0;
+    if (rows == 0 || cols == 0) {
+      _totalBytes = 0;
+      return;
+    }
+
+    const size_t elems = rows * cols;
+    if (elems / cols != rows) {
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
+      throw std::overflow_error("Array size calculation overflow");
+    }
+    _totalBytes = elems * sizeof(T);
+    if (_totalBytes / sizeof(T) != elems) {
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
+      throw std::overflow_error("Array size calculation overflow");
+    }
+
 #if defined(VIRTUAL_ARRAY_PURE_MMAP)
-  VirtualArray(size_t rows, size_t cols, const char* filename)
-      : _base(nullptr),
-        _rows(rows),
-        _cols(cols),
-        _totalBytes(rows * cols * sizeof(T)),
-        _size(0),
-        _backing_file(filename),
-        fd(-1) {
     // Open and setup the backing file
     fd = ::open(_backing_file.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
       throw std::runtime_error("Failed to open backing file");
     }
 
     if (::ftruncate(fd, _totalBytes) < 0) {
       ::close(fd);
       fd = -1;
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
       throw std::runtime_error("Failed to set file size");
     }
 
@@ -217,28 +266,22 @@ class VirtualArray {
       ::close(fd);
       fd = -1;
       _base = nullptr;
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
       throw std::runtime_error("Failed to memory-map backing file");
     }
 
     // These are just hints, failures are OK
     ::madvise(_base, _totalBytes, MADV_HUGEPAGE);
     ::madvise(_base, _totalBytes, MADV_SEQUENTIAL);
-  }
 #else  // VIRTUAL_ARRAY_FULL_MEMORY
-  VirtualArray(size_t rows, size_t cols)
-      : _rows(rows),
-        _cols(cols),
-        _totalBytes(rows * cols * sizeof(T)),
-        _data(nullptr),
-        _size(0) {
-    // Check if we have enough virtual memory space (on 64-bit systems this is usually fine)
-    if (_totalBytes == 0 || _totalBytes / sizeof(T) != rows * cols) {
-      throw std::overflow_error("Array size calculation overflow");
-    }
-
     // Allocate memory - this will use swap if physical memory is insufficient
     _data = static_cast<T*>(std::malloc(_totalBytes));
     if (_data == nullptr) {
+      _rows = 0;
+      _cols = 0;
+      _totalBytes = 0;
       throw std::bad_alloc();
     }
 
@@ -248,6 +291,28 @@ class VirtualArray {
 
     std::cout << "Allocated " << _totalBytes / (1024 * 1024)
               << " MB of virtual memory for array of type " << typeid(T).name() << std::endl;
+#endif
+  }
+
+#if defined(VIRTUAL_ARRAY_PURE_MMAP)
+  VirtualArray(size_t rows, size_t cols, const char* filename)
+      : _base(nullptr),
+        fd(-1),
+        _backing_file(filename),
+        _rows(rows),
+        _cols(cols),
+        _totalBytes(0),
+        _size(0) {
+    allocate(rows, cols);
+  }
+#else  // VIRTUAL_ARRAY_FULL_MEMORY
+  VirtualArray(size_t rows, size_t cols)
+      : _data(nullptr),
+        _rows(rows),
+        _cols(cols),
+        _totalBytes(0),
+        _size(0) {
+    allocate(rows, cols);
   }
 #endif
 
