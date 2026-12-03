@@ -45,6 +45,7 @@
 #ifndef RFE_CORE_HPP
 #define RFE_CORE_HPP
 
+#include "Core/hpp/RkView.hpp"
 #include "Core/hpp/SparseMatrix.hpp"
 
 #include <algorithm>
@@ -70,29 +71,30 @@ class RFECore {
   using offset_t = M::offset_type;
   using Triplet = M::Triplet;
 
-  // rk: row-major rank lists, n*l ints (legacy stride l). Read AND written in
-  // place, exactly as the legacy's sorts do.
+  // The caller owns the row-major N*L ranking and keeps its backing stable
+  // for the lifetime of the core. Sorting writes through to that backing.
   RFECore(std::vector<int>& rk, size_t n, size_t l, int k, int t, double pa,
           bool performCCs = false, double th_cc = 0.0)
-      : rk_(rk), n_(n), l_((int)l), k_(k), t_(t), pa_(pa), th_cc_(th_cc) {
-    if (l_ > (int)n_) throw std::runtime_error("RFE: L can't be greater than N");
-    // Not checked by the legacy's checkParameters (RFE.cpp:50-56), which only
-    // tests l > n -- but its own createEmb reads rkLists[l*q + pos1] for
-    // pos1 < k (RFE.cpp:589), so k > l reads out of bounds, and rankKScore
-    // divides by log(k) (RFE.cpp:645), so k < 2 is 0/0. Fail fast instead.
+      : RFECore(RkView(rk), n, l, k, t, pa, performCCs, th_cc) {
+    rank_vector_ = &rk;
+  }
+
+  RFECore(RkView rk, size_t n, size_t l, int k, int t, double pa,
+          bool performCCs = false, double th_cc = 0.0)
+      : rk_(rk), n_(n), l_(0), k_(k), t_(t), pa_(pa), th_cc_(th_cc),
+        performCCs_(performCCs) {
+    if (l > n) throw std::runtime_error("RFE: L can't be greater than N");
+    if (n > static_cast<size_t>(std::numeric_limits<int>::max()))
+      throw std::runtime_error("RFE: N exceeds the supported rank ID range");
+    l_ = static_cast<int>(l);
+    // createEmb indexes the first k entries; rankKScore divides by log(k).
     if (k_ > l_) throw std::runtime_error("RFE: need K <= L");
     if (k_ < 2) throw std::runtime_error("RFE: need K >= 2");
-    if (rk_.size() != (size_t)n_ * (size_t)l_) {
+    if (l > std::numeric_limits<size_t>::max() / sizeof(uint32_t) / n ||
+        rk_.size() != n * l) {
       throw std::runtime_error("RFE: rkLists size != N*L");
     }
-    // H27 (Etapa provisória / Section 1): the flag is STORED, not acted on here.
-    // The CC stages exist as callable seams (F8a-F8f) but run() does NOT yet
-    // wire the full F8g/F8h + integration sequence, so honouring the flag would
-    // emit different rank lists than the legacy. run() refuses it loudly (see
-    // the throw at its top); the carrier's "supported" claim is likewise false
-    // until Etapa 9. Removal is the Etapa 9 acceptance criterion (grep == 0).
-    // th_cc_ is already initialised in the member-init list (: th_cc_(th_cc)).
-    performCCs_ = performCCs;
+    if (rk_.is_null()) throw std::runtime_error("RFE: null ranking storage");
   }
 
 // ------------------------------------------------------------------ F1 --
@@ -143,7 +145,7 @@ class RFECore {
       double t_row = prof ? omp_get_wtime() : 0.0;
       for (std::size_t q = r0; q < r1; ++q) {
         for (int i = 0; i < l_; ++i) {
-          const int img = rk_[(std::size_t)l_ * q + (std::size_t)i];
+          const int img = rk_.get((std::size_t)l_ * q + (std::size_t)i);
           const int posqi = i + 1;
           const int posiq = position_of((idx_t)img, (idx_t)q);
           if (prof && posiq == l_ + 2) ++p_absent_chunk[(std::size_t)tid];
@@ -267,12 +269,12 @@ class RFECore {
         // column: img_n = rk[l*q + pos1], and the inner loop walks THAT image's
         // own list. Order is load-bearing (see H1 above).
         for (int pos1 = 0; pos1 < k_; ++pos1) {
-          const int img_n = rk_[(std::size_t)l_ * q + (std::size_t)pos1];
+          const int img_n = rk_.get((std::size_t)l_ * q + (std::size_t)pos1);
           const float wn = rank_kscore(pos1 + 1);
           acc.add((idx_t)img_n, wn);                       // term 1
           for (int pos2 = 0; pos2 < k_; ++pos2) {
             const float wnn = rank_kscore(pos2 + 1);
-            const int img_nn = rk_[(std::size_t)l_ * img_n + (std::size_t)pos2];
+            const int img_nn = rk_.get((std::size_t)l_ * img_n + (std::size_t)pos2);
             acc.add((idx_t)img_nn, wn * wnn);               // term 2, float product
           }
         }
@@ -601,7 +603,7 @@ void f4_combine_reverse_emb() {
       ra.clear();
       emb_.for_each_in_row((idx_t)q, [&](idx_t c, float v) { ra.emplace_back(c, v); });
       for (int i = 0; i < l_; ++i) {
-        const int img = rk_[(std::size_t)l_ * q + (std::size_t)i];
+        const int img = rk_.get((std::size_t)l_ * q + (std::size_t)i);
         rb.clear();
         emb_.for_each_in_row((idx_t)img, [&](idx_t c, float v) { rb.emplace_back(c, v); });
         const float sim = merge_sim(ra, rb);
@@ -1070,7 +1072,7 @@ void f4_combine_reverse_emb() {
       std::vector<int>& s = inc_elems_l_[(std::size_t)q];
       s.reserve((std::size_t)l_);
       for (int i = 0; i < l_; ++i)
-        s.push_back(rk_[(std::size_t)l_ * q + (std::size_t)i]);
+        s.push_back(rk_.get((std::size_t)l_ * q + (std::size_t)i));
       std::sort(s.begin(), s.end());
       s.erase(std::unique(s.begin(), s.end()), s.end());
     }
@@ -1142,7 +1144,7 @@ void f4_combine_reverse_emb() {
       std::vector<int> rkTmp(cap);
       std::vector<float> a(cap);
       for (int i = 0; i < l_; ++i) {
-        const int img = rk_[(std::size_t)l_ * q + (std::size_t)i];
+        const int img = rk_.get((std::size_t)l_ * q + (std::size_t)i);
         rkTmp[(std::size_t)i] = img;
         a[(std::size_t)i] = (img == q) ? diag_pin_ : gram_.get((idx_t)q, (idx_t)img);
       }
@@ -1183,7 +1185,7 @@ void f4_combine_reverse_emb() {
       if (self_pos > 0) std::swap(sorted[0], sorted[self_pos]);
 
       for (int i = 0; i < l_; ++i)
-        rk_[(std::size_t)l_ * q + (std::size_t)i] = sorted[(std::size_t)i];
+        rk_.set((std::size_t)l_ * q + (std::size_t)i, sorted[(std::size_t)i]);
     }
     // Outside the parallel region, where a throw actually propagates.
     for (std::size_t q = 0; q < (std::size_t)n_; ++q) {
@@ -1240,7 +1242,7 @@ void f4_combine_reverse_emb() {
     // legacy's own order (current list first, then extras ascending by id).
     auto value_at = [&](std::size_t s) -> float {
       if (s < (std::size_t)l_) {
-        const int img = rk_[(std::size_t)l_ * q + s];
+        const int img = rk_.get((std::size_t)l_ * q + s);
         return (img == q) ? diag_pin_ : gram_.get((idx_t)q, (idx_t)img);
       }
       const std::size_t e = s - (std::size_t)l_;
@@ -1254,7 +1256,7 @@ void f4_combine_reverse_emb() {
     for (std::size_t s = 0; s < cap && s < top_l; ++s) {
       const std::size_t pos = ord[s];
       out.push_back(pos < (std::size_t)l_
-                        ? rk_[(std::size_t)l_ * q + pos]
+                        ? rk_.get((std::size_t)l_ * q + pos)
                         : extras[pos - (std::size_t)l_]);
     }
     return out;
@@ -1274,7 +1276,12 @@ void validate_input() {
     std::size_t base = (std::size_t)l_ * q;
     bool has_self = false;
     for (int i = 0; i < l_; ++i) {
-      int v = rk_[base + (std::size_t)i];
+      const size_t index = base + static_cast<size_t>(i);
+      int v = 0;
+      if (!rk_.try_get_int(index, v))
+        throw std::runtime_error("RFE: row " + std::to_string(q) + " has id " +
+                                 std::to_string(rk_.get_u32(index)) + " out of range [0, " +
+                                 std::to_string(n_) + ")");
       if (v < 0 || v >= n_) {
         throw std::runtime_error("RFE: row " + std::to_string(q) + " has id " + std::to_string(v) + " out of range [0, " + std::to_string(n_) + ")");
       }
@@ -1289,10 +1296,10 @@ void validate_input() {
           "RFE: row " + std::to_string(q) +
           " does not contain its own id; the legacy reads out of bounds at "
           "this point (RFE.cpp:754-756)");
-    if (rk_[base] != (int)q) ++self_off0_;
+    if (rk_.get(base) != (int)q) ++self_off0_;
     // Reset seen for next row
     for (int i = 0; i < l_; ++i) {
-      seen[(std::size_t)rk_[base + (std::size_t)i]] = 0;
+      seen[(std::size_t)rk_.get(base + (std::size_t)i)] = 0;
     }
   }
   // Controlled log (Etapa 6b item 8): fires only under RFE_RKSELF_OFF0, matching
@@ -1314,25 +1321,11 @@ void validate_input() {
   // block once instead of t_ times, and the gate stayed green because the gate
   // never called it. A gate must exercise the production entry point.
   //
-  // Mirrors RFE::runUdlMethod() (RFE.cpp:102-124) restricted to the in-scope
-  // core. The legacy's tail -- if (performCCs) execRRCCs(); and
-  // if (rerankByEmb || exportEmbeddings) execRRByEmbCCs(); -- is NOT fully
-  // ported. RERANK_BY_EMB / EXPORT_EMBEDDINGS are refused by the carrier's
-  // preprocess() (RFE.hpp:92-96). PERFORM_CCS is refused HERE, at the top of
-  // run(), rather than being skipped: silently ignoring it would emit different
-  // rank lists than the legacy. Etapa 9 replaces this throw with the real
-  // post-f7b CC sequence.
+  // D-0011: run only the main ranking. The CC request is still accepted.
   void run() {
-    // Section 1 (H27): refuse the un-integrated CC flag LOUDLY before any work.
-    if (performCCs_) {
-      // Allow opt-in for development: RFE_ALLOW_CC=1
-      const char* allow = std::getenv("RFE_ALLOW_CC");
-      if (!allow || std::string(allow) != "1") {
-        throw std::runtime_error(
-            "RFE: PERFORM_CCS em integracao (WIP), ver Etapa 9 -- recusado para nao "
-            "emitir rkLists diferentes do legado; use RFE_ALLOW_CC=1 para forcar");
-      }
-    }
+    if (performCCs_)
+      std::cout << "[RFE] Warning: PARAM_RFE_PERFORM_CCS=TRUE ignored; "
+                   "CC is disabled. Running MAIN only.\n";
     // H4: validate input at the START of run() -- O(N*L) fail-fast before any computation
     validate_input();
 
@@ -1422,6 +1415,9 @@ void validate_input() {
     }
     trace_memory_boundary("F7B_DONE");
 
+#if 0
+    // D-0011 (docs/DECISIONS.md): CC is intentionally disabled. Preserve
+    // this post-F7b sequence and its F8 kernels for a future approved reactivation.
     // Etapa 9: PERFORM_CCS integration -- post-F7b CC sequence
     if (performCCs_) {
       // 1. Release F1-F7b heavy memory (gram_, inv_of_col_, sim_, remb_).
@@ -1493,6 +1489,8 @@ void validate_input() {
       tm(runprof_.t_f8h, [this] { f8h_rerank_tail(); });
       if (prof) { runprof_.pk_f8h = (double)peak_kb(); }
     }
+
+#endif
 
     if (prof) runprof_.end(*this, omp_get_wtime() - R0);
   }
@@ -1580,7 +1578,7 @@ void validate_input() {
       long long visits = 0;
       for (std::size_t q = 0; q < (std::size_t)c.n_; ++q)
         for (int i = 0; i < c.l_; ++i) {
-          const int img = c.rk_[(std::size_t)c.l_ * q + (std::size_t)i];
+          const int img = c.rk_.get((std::size_t)c.l_ * q + (std::size_t)i);
           if (img >= 0 && (std::size_t)img < (std::size_t)c.n_) visits += (long long)sz[img];
         }
       return visits;
@@ -1701,7 +1699,8 @@ void validate_input() {
               << ",rss_kb=" << trace_kb(resident_kb())
               << ",vmhwm_kb=" << trace_kb(peak_kb())
               << ",rank_cells=" << rk_.size()
-              << ",rank_capacity_bytes=" << rk_.capacity() * sizeof(int)
+              << ",rank_capacity_bytes="
+              << (rank_vector_ ? rank_vector_->capacity() * sizeof(int) : rk_.raw_bytes())
               << ",sim_cells=" << sim_.nnz()
               << ",sim_capacity_bytes=" << sim_.storage_capacity_bytes()
               << ",emb_cells=" << emb_.nnz()
@@ -1735,7 +1734,7 @@ void validate_input() {
 
   // FNV-1a over the raw bytes of the rank lists -- the SAME instrument the
   // Step 0 golden uses, so the digests are directly comparable.
-  std::uint64_t ck_rk() const { return fnv_bytes(rk_.data(), rk_.size() * sizeof(int)); }
+  std::uint64_t ck_rk() const { return fnv_bytes(rk_.raw_data(), rk_.raw_bytes()); }
   // FNV-1a over the CSR cells as (row, col, value_bits). The offset basis is the
   // golden's literal -- see fnv_bytes below for why it is NOT the canonical one.
   std::uint64_t ck_sim() const {
@@ -1867,10 +1866,13 @@ void validate_input() {
   }
   const std::vector<std::vector<int>>& inc_elems_l() const { return inc_elems_l_; }
   std::uint64_t ck_gram() const { return ck_csr(gram_); }
-  // Read-only view of the rank lists, for the end-to-end gate. rk_ is the same
-  // object the legacy mutates in place, so this is the same aliasing the legacy
-  // has -- the gate compares it against the reference's own vector.
-  const std::vector<int>& rk_ref() const { return rk_; }
+  // Legacy view for callers that supplied a vector. Raw-view callers already
+  // hold the ranking backing and can read it without materializing a vector.
+  const std::vector<int>& rk_ref() const {
+    if (rank_vector_ == nullptr)
+      throw std::logic_error("RFE: rk_ref requires the vector<int> constructor");
+    return *rank_vector_;
+  }
 
  private:
   // F1's cost attribution (Step 3 / Step 3c). Phases at the granularity the
@@ -2108,7 +2110,7 @@ void validate_input() {
     inv_n_.assign((std::size_t)n_, 0);
     for (std::size_t row = 0; row < (std::size_t)n_; ++row) {
       for (int i = 0; i < l_; ++i) {
-        const int c = rk_[(std::size_t)l_ * row + (std::size_t)i];
+        const int c = rk_.get((std::size_t)l_ * row + (std::size_t)i);
         if (c < 0 || c >= (int)n_) continue;      // fail-fast guard, see below
         inv_rows_[(std::size_t)c].push_back((std::uint32_t)row);
         inv_pos_[(std::size_t)c].push_back((std::uint32_t)i);
@@ -2249,7 +2251,7 @@ void validate_input() {
         local.clear();
         local.reserve((std::size_t)l_);
         for (int i = 0; i < l_; ++i) {
-          const int img = rk_[(std::size_t)l_ * q + (std::size_t)i];
+          const int img = rk_.get((std::size_t)l_ * q + (std::size_t)i);
           // Absent cells read the legacy's zero-fill (initSparseMatrix), which is
           // exactly what get() returns for an absent cell -- same value.
           const float v = sim_.get((idx_t)q, (idx_t)img);
@@ -2267,7 +2269,7 @@ void validate_input() {
                          [](const std::pair<float, int>& a,
                             const std::pair<float, int>& b) { return a.first > b.first; });
         for (int i = 0; i < l_; ++i)
-          rk_[(std::size_t)l_ * q + (std::size_t)i] = local[(std::size_t)i].second;
+          rk_.set((std::size_t)l_ * q + (std::size_t)i, local[(std::size_t)i].second);
 
         // Self pinned to position 0, unconditionally (RFE.cpp:754-766). This is
         // NOT a tie question: it is a separate swap applied AFTER the sort. The
@@ -2283,14 +2285,14 @@ void validate_input() {
         // the region, where it propagates normally.
         int self_pos = -1;
         for (int i = 0; i < l_; ++i) {
-          if (rk_[(std::size_t)l_ * q + (std::size_t)i] == (int)q) { self_pos = i; break; }
+          if (rk_.get((std::size_t)l_ * q + (std::size_t)i) == (int)q) { self_pos = i; break; }
         }
         if (self_pos < 0) {
           missing_self[(std::size_t)q] = 1;
           continue;
         }
         if (self_pos > 0) {
-          std::swap(rk_[(std::size_t)l_ * q], rk_[(std::size_t)l_ * q + (std::size_t)self_pos]);
+          rk_.swap_elems((std::size_t)l_ * q, (std::size_t)l_ * q + (std::size_t)self_pos);
         }
       }
     }
@@ -2311,7 +2313,8 @@ void validate_input() {
     }
   }
 
-  std::vector<int>& rk_;
+  RkView rk_;
+  const std::vector<int>* rank_vector_ = nullptr;
   std::size_t n_;
   int l_, k_, t_;
   double pa_;
@@ -2349,8 +2352,7 @@ void validate_input() {
   // F8 state (Etapa 3-6: PERFORM_CCS)
   // th_cc_ mirrors the legacy's double member (repo-root RFE.hpp:140).
   double th_cc_ = 0.0;
-  // H27 (Section 1): the CC flag is stored so run() can refuse it (Etapa 9 will
-  // consume it for the real post-f7b CC sequence and drop the throw).
+  // D-0011: a true request warns in run() and leaves the pipeline in MAIN mode.
   bool performCCs_ = false;
   // F8a: edges_ccs_ is the FULL sorted edge vector (never truncated -- the
   // reference's processCCs iterates by value and breaks, it does not resize).
@@ -2591,7 +2593,7 @@ inline void RFECore::f8a_create_edges_ccs() {
       emb_.for_each_in_row((idx_t)q,
                            [&](idx_t c, float v) { ra.emplace_back(c, v); });
       for (int i = 0; i < k_; ++i) {
-        const int img_nn = rk_[(std::size_t)l_ * q + (std::size_t)i];
+        const int img_nn = rk_.get((std::size_t)l_ * q + (std::size_t)i);
         if ((int)q == img_nn) continue;
         rb.clear();
         emb_.for_each_in_row((idx_t)img_nn,
@@ -3205,7 +3207,7 @@ inline void RFECore::f8g_rerank_cells() {
   for (int q = 0; q < (int)n_; ++q) {
     for (int i = 0; i < l_; ++i) {
       f8g_inc_elems_l_[(std::size_t)q].insert(
-          rk_[(std::size_t)l_ * (std::size_t)q + (std::size_t)i]);
+          rk_.get((std::size_t)l_ * (std::size_t)q + (std::size_t)i));
     }
   }
 }
@@ -3242,7 +3244,7 @@ inline void RFECore::f8h_rerank_tail() {
     // 2. rkTmp = first l of rk_[q] + extras (extras already ascending by id).
     std::vector<int> rkTmp((std::size_t)l_ + extras.size());
     for (int i = 0; i < l_; ++i) {
-      rkTmp[(std::size_t)i] = rk_[(std::size_t)l_ * (std::size_t)q + (std::size_t)i];
+      rkTmp[(std::size_t)i] = rk_.get((std::size_t)l_ * (std::size_t)q + (std::size_t)i);
     }
     std::copy(extras.begin(), extras.end(), rkTmp.begin() + l_);
 
@@ -3280,7 +3282,7 @@ inline void RFECore::f8h_rerank_tail() {
 
     // 6. Copy back only first l entries.
     for (int i = 0; i < l_; ++i) {
-      rk_[(std::size_t)l_ * (std::size_t)q + (std::size_t)i] = rkTmp[(std::size_t)i];
+      rk_.set((std::size_t)l_ * (std::size_t)q + (std::size_t)i, rkTmp[(std::size_t)i]);
     }
   }
 

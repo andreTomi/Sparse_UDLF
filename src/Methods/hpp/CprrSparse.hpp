@@ -1,6 +1,7 @@
 #ifndef CPRR_SPARSE_HPP
 #define CPRR_SPARSE_HPP
 
+#include "Core/hpp/RkView.hpp"
 #include "CprrSparseCore.hpp"
 #include "Method.hpp"
 #include "MethodFactory.hpp"
@@ -45,8 +46,10 @@ class CprrSparse : public Method {
     if (rkLists->size() != count)
       throw std::runtime_error("CPRR_SPARSE: input ranked-list size != N*L");
 
+    RkView ranks(&(*rkLists)[0], count);
+    // Keep the working ranking private until every kernel succeeds.
     std::vector<uint32_t> input(count);
-    for (size_t i = 0; i < count; ++i) input[i] = (*rkLists)[i];
+    for (size_t i = 0; i < count; ++i) input[i] = ranks.get_u32(i);
     cprr::validate_input_I4(input.data(), n, l, k, "CPRR_SPARSE");
 
     cprr::SparseState state = cprr::make_state(std::move(input), n, l, k, t, l);
@@ -70,7 +73,7 @@ class CprrSparse : public Method {
         cprr::k2_sortZero(state);
     }
 
-    for (size_t i = 0; i < count; ++i) (*rkLists)[i] = state.lists[i];
+    for (size_t i = 0; i < count; ++i) ranks.set_u32(i, state.lists[i]);
   }
 
   void postprocess() override {}

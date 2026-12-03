@@ -7,7 +7,6 @@
 
 #include <limits>
 #include <stdexcept>
-#include <vector>
 
 // Framework adapter for the validated LHRR sparse core. Parallel phase C is
 // opt-in; the default remains the serial execution path.
@@ -42,15 +41,12 @@ class LHRRSparse : public Method {
     if (rkLists->size() != count)
       throw std::runtime_error("LHRR_SPARSE: input ranked-list size != N*L");
 
-    std::vector<uint32_t> input(count);
-    for (size_t i = 0; i < count; ++i) input[i] = (*rkLists)[i];
-
     const int k = config.get<int>("PARAM_LHRR_SPARSE_K");
     const int t = config.get<int>("PARAM_LHRR_SPARSE_T");
     const int threads = config.get<int>("PARAM_LHRR_SPARSE_THREADS");
     lhrr_sparse::Pipeline pipeline;
     pipeline.init(static_cast<int>(n), static_cast<int>(l), k, t);
-    pipeline.set_rkLists(input.data());
+    pipeline.set_rkLists(RkView(&(*rkLists)[0], count));
     pipeline.run(threads);
 
     const auto& result = pipeline.get_result();

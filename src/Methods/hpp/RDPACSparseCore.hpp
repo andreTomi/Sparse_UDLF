@@ -1,6 +1,7 @@
 #ifndef RDPAC_SPARSE_CORE_HPP
 #define RDPAC_SPARSE_CORE_HPP
 
+#include "RkView.hpp"
 #include "SparseMatrix.hpp"
 
 #include <omp.h>
@@ -208,45 +209,6 @@ class RDPACSparseCore {
   }
 
  private:
-  struct RkView {
-    int* iptr = nullptr;
-    uint32_t* uptr = nullptr;
-    size_type len = 0;
-
-    explicit RkView(std::vector<int>& v)
-        : iptr(v.data()), uptr(nullptr), len(v.size()) {}
-    RkView(uint32_t* p, size_type n_elems)
-        : iptr(nullptr), uptr(p), len(n_elems) {}
-
-    size_type size() const { return len; }
-    bool is_null() const { return iptr == nullptr && uptr == nullptr; }
-
-    bool read_checked_int(size_type idx, int& out) const {
-      if (uptr != nullptr) {
-        const uint32_t v = uptr[idx];
-        if (v > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-          return false;
-        }
-        out = static_cast<int>(v);
-        return true;
-      }
-      out = iptr[idx];
-      return true;
-    }
-
-    int operator[](size_type idx) const {
-      return uptr != nullptr ? static_cast<int>(uptr[idx]) : iptr[idx];
-    }
-
-    void set(size_type idx, int val) {
-      if (uptr != nullptr) {
-        uptr[idx] = static_cast<uint32_t>(val);
-      } else {
-        iptr[idx] = val;
-      }
-    }
-  };
-
   struct NzRowView {
     const uint32_t* cols;
     const uint32_t* pos32;
@@ -321,7 +283,7 @@ class RDPACSparseCore {
         ValidateErr row_err = ValidateErr::None;
         for (size_type pos = 0; pos < width_; ++pos) {
           int col = 0;
-          if (!rk_.read_checked_int(index(row, pos), col) || col < 0 ||
+          if (!rk_.try_get_int(index(row, pos), col) || col < 0 ||
               static_cast<size_t>(col) >= n_) {
             row_err = ValidateErr::OutOfRange;
             break;

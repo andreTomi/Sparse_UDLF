@@ -9,6 +9,7 @@
  *   (if performCCs) execRRCCs() -> (if rerankByEmb||exportEmbeddings) execRRByEmbCCs()
  * which is exactly the core's run(): f1_rank_norm() -> t x (f2,f3,f4,f7a) ->
  * f2,f3,f4 -> f5 -> f6 -> f7b (f7a = reRankingByEmbSim, the t-loop phase).
+ * CC requests warn and run MAIN only (D-0011 in docs/DECISIONS.md).
  *
  * BUILD CONTRACT -- fail-closed by design. The identity guarantees hold only
  * under the strict build (no -ffast-math, no FMA contraction). Measured under
@@ -120,18 +121,7 @@ protected:
     // DataProvider stride == l (rkLists width == l, no L_MULT)
     dataProvider.setL(l);
 
-    // PERFORM_CCS is fully integrated (Etapa 9: F8a..F8h run inside RFECore::run()
-    // when the flag is set) and gated green (test_rfe_cc_golden + test_rfe_cc_parity
-    // in run_all.sh). RFECore::run() keeps a development opt-in: it executes the
-    // CC sequence only when RFE_ALLOW_CC=1 is exported (refuses otherwise, to
-    // avoid emitting rank lists that differ from the legacy before the gate was
-    // green). So PARAM_RFE_PERFORM_CCS=TRUE is honoured here, and the caller
-    // must also export RFE_ALLOW_CC=1 for the CC path to run.
-    // CC at ALOI scale (N=72000) needs a dense n x n scratch (F8g A_Dense,
-    // ~20.7 GB) and is out of scope on this host (< 32 GB RAM); see
-    // Data/phase_profile/rfe_fast/README.md.
-    logMessage("[RFE] Initialized (strict build required; PERFORM_CCS integrated "
-               "and gated, runs with RFE_ALLOW_CC=1)");
+    logMessage("[RFE] Initialized (strict build required)");
   }
 
 private:
@@ -177,20 +167,20 @@ private:
           "); check the input file width");
     }
 
-    // Copy VirtualArray -> vector<int> (exactly like BFSTree/RDPAC)
-    std::vector<int> rk(total);
+    RkView caller_ranks(&(*rkLists)[0], total);
+    // Keep mutations private until the entire pipeline succeeds.
+    std::vector<uint32_t> working_ranks(total);
     for (size_t i = 0; i < total; ++i)
-      rk[i] = static_cast<int>((*rkLists)[i]);
+      working_ranks[i] = caller_ranks.get_u32(i);
 
-    // RFECore constructor validates performCCs
-    RFECore core(rk, static_cast<size_t>(n), stride, k, t, pa, performCCs, th_cc);
+    RFECore core(RkView(working_ranks), static_cast<size_t>(n), stride, k, t, pa,
+                 performCCs, th_cc);
 
     // X9: carrier calls EXACTLY core.run() -- do NOT re-spell the sequence
     core.run();
 
-    // Copy result back to VirtualArray
     for (size_t i = 0; i < total; ++i)
-      (*rkLists)[i] = static_cast<uint32_t>(rk[i]);
+      caller_ranks.set_u32(i, working_ranks[i]);
 
     logMessage("[RFE] Finished (rk nnz=" + std::to_string(total) + ")");
   }

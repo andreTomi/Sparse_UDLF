@@ -12,6 +12,7 @@
 #ifndef BFSTREE_CORE_HPP
 #define BFSTREE_CORE_HPP
 
+#include "Core/hpp/RkView.hpp"
 #include "Core/hpp/SparseMatrix.hpp"
 
 #include <algorithm>
@@ -864,42 +865,6 @@ class BFSTreeCore {
   }
 
  private:
-  struct RkView {
-    int* iptr = nullptr;
-    uint32_t* uptr = nullptr;
-    size_t len = 0;
-
-    RkView() = default;
-    RkView(int* p, size_t n) : iptr(p), len(n) {}
-    RkView(uint32_t* p, size_t n) : uptr(p), len(n) {}
-
-    size_t size() const { return len; }
-    bool is_u32() const { return uptr != nullptr; }
-
-    int get(size_t idx) const {
-      return iptr ? iptr[idx] : static_cast<int>(uptr[idx]);
-    }
-    void set(size_t idx, int val) {
-      if (iptr) {
-        iptr[idx] = val;
-      } else {
-        uptr[idx] = static_cast<uint32_t>(val);
-      }
-    }
-    void swap_elems(size_t a, size_t b) {
-      if (iptr) {
-        std::swap(iptr[a], iptr[b]);
-      } else {
-        std::swap(uptr[a], uptr[b]);
-      }
-    }
-    int operator[](size_t idx) const { return get(idx); }
-    const void* raw_data() const {
-      return iptr ? static_cast<const void*>(iptr)
-                  : static_cast<const void*>(uptr);
-    }
-  };
-
   void init_and_validate() {
     check_dimensions(n_, l_, topK_);
     if (B_ < 1) throw std::runtime_error("BFSTree: B must be >= 1");
@@ -947,7 +912,7 @@ class BFSTreeCore {
         for (size_t p = 0; p < l_; ++p) {
           size_t uid = 0;
           if (rk_.is_u32()) {
-            const uint32_t raw = rk_.uptr[base + p];
+            const uint32_t raw = rk_.get_u32(base + p);
             if (raw > (uint32_t)std::numeric_limits<int>::max() ||
                 (size_t)raw >= n_) {
               reason = 1;
@@ -955,7 +920,7 @@ class BFSTreeCore {
             }
             uid = (size_t)raw;
           } else {
-            const int raw = rk_.iptr[base + p];
+            const int raw = rk_.get(base + p);
             if (raw < 0 || (size_t)raw >= n_) {
               reason = 1;
               break;

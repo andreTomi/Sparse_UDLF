@@ -1,6 +1,8 @@
 #ifndef LHRR_SPARSE_CORE_HPP
 #define LHRR_SPARSE_CORE_HPP
 
+#include "Core/hpp/RkView.hpp"
+
 // Faithful LHRR sparse core. Execution stays serial by default; phase C can
 // opt into row-parallel OpenMP. Checkpoint drivers remain under ports/LHRR.
 #include <algorithm>
@@ -353,6 +355,14 @@ class Pipeline {
 
   void set_rkLists(const uint32_t* src) {
     std::copy(src, src + rkLists.size(), rkLists.begin());
+  }
+
+  void set_rkLists(RkView src) {
+    if (src.is_null() || src.size() != rkLists.size())
+      throw std::runtime_error("LHRR_SPARSE: invalid ranked-list view");
+    for (size_t i = 0; i < rkLists.size(); ++i) {
+      rkLists[i] = src.get_u32(i);
+    }
   }
 
   void run(int requested_threads = 1) {
