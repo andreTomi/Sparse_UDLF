@@ -6,6 +6,8 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -23,50 +25,48 @@
 // the k-loop runs, so the reference's per-iteration clean+generate+
 // normalize of W is idempotent and runs once.
 //
-// Layout: rk_ is the framework's positional N x list_width ranked list.
+// Layout: rk_ is the framework's positional N x list_width ranked list
+// (wrapped in RkView to support both std::vector<int>& and uint32_t*).
 // rwl_/prod_ are positional N x list_width buffers (column id is
-// rk_[row*width + pos]); fill_ is the only CSR matrix, built once by
-// build_from_partial_results and read by column during the initial sort.
-// w_ is N x (k_end+1): positions 0..k_end-1 hold pow(p, pos+1), the extra
-// slot exists only so the w_k snapshot can read position k_end (always 0).
-// inv_ is a per-row (col,pos) index built after the fill sort; it replaces
-// CSR lower_bound for the m2(l,j) lookups in multiplyL1.
+// rk_[row*width + pos]), lazily allocated and staged-freed to minimize
+// peak RSS. Phase 2 replaces fill_ CSRMatrix with a 2-pass flat reverse
+// top-L CSR index (rev_rowptr_, rev_src_, rev_pos16_/32_) freed right
+// after sort_rows(false) (or after post_fill). Phase 3 stores nonzero
+// entries in a 2-pass flat CSR (nz_rowptr_, nz_col_, nz_pos16_/32_).
+// Phase 1 uses Gustavson row-wise scatter for multiply_l1_out_of_place,
+// materializes nz_val_ while freeing rwl_, and builds a flat SoA Eytzinger
+// inverse index (inv_col_, inv_pos16_/32_) for multiply_l1_inplace.
 //
 // Bit-exactness contract: accumulation order mirrors the dense loops
 // (lk asc, j asc, i asc) in float; sumIdentityAlpha's diagonal promotes to
 // double exactly as the reference expression does. OpenMP splits only
 // row-independent work (or reader/writer phases separated by a barrier),
 // so results are identical at any thread count -- enforced by the parity
-// gate and the thread-determinism md5 stage in run_all.sh. Do NOT compile
-// the parity gate with -ffast-math.
+// gate and the thread-determinism sha256 check. Do NOT compile with
+// -ffast-math or -ffp-contract=fast.
 //
 // Wait policy: on SMT hosts, run under OMP_WAIT_POLICY=PASSIVE. libgomp's
-// default ACTIVE spin-wait in multiply_l1's per-level barriers starves the
-// hardware thread each spinner shares a core with (bench_rdpac: 0.45x at
-// 12 threads on 6 cores without it, 1.9-4.9x with it). The policy only
-// changes the waiting strategy -- results are bit-exact under either
-// (enforced by the gates, which run both ways).
+// default ACTIVE spin-wait in multiply_l1_inplace's per-level barriers
+// starves the hardware thread each spinner shares a core with. The policy
+// only changes the waiting strategy -- results are bit-exact under either.
 class RDPACSparseCore {
  public:
   using size_type = std::size_t;
-  using Mat = CSRMatrix<float>;
-  using MatRow = Mat::size_type;
-  using MatCol = Mat::index_type;
   using Hook = std::function<void(const char*)>;
 
   RDPACSparseCore(std::vector<int>& ranked_lists,
                   size_type n, size_type l, size_type list_width,
                   double p, double pl, int k_start, int k_inc, int k_end)
       : rk_(ranked_lists), n_(n), l_(l), width_(list_width),
-        p_(p), pl_(pl), k_start_(k_start), k_inc_(k_inc), k_end_(k_end),
-        w_(n * static_cast<size_t>(k_end > 0 ? k_end + 1 : 1), 0.0f),
-        rwl_(n * list_width, 0.0f),
-        prod_(n * list_width, 0.0f),
-        nonzero_(n),
-        nz_pos_(n),
-        fill_(static_cast<MatRow>(n), static_cast<MatCol>(n), 2 * n * l),
-        inv_(n),
-        tmp_col_(n, 0.0f) {
+        p_(p), pl_(pl), k_start_(k_start), k_inc_(k_inc), k_end_(k_end) {
+    validate();
+  }
+
+  RDPACSparseCore(uint32_t* ranked_lists, size_type total_size,
+                  size_type n, size_type l, size_type list_width,
+                  double p, double pl, int k_start, int k_inc, int k_end)
+      : rk_(ranked_lists, total_size), n_(n), l_(l), width_(list_width),
+        p_(p), pl_(pl), k_start_(k_start), k_inc_(k_inc), k_end_(k_end) {
     validate();
   }
 
@@ -74,9 +74,11 @@ class RDPACSparseCore {
   // Hook names are stable and are what test_rdpac_parity compares.
   void run(Hook hook = nullptr) {
     fill_and_sort();
-    build_inv();
+    if (!hook) {
+      free_rev();
+    }
     notify(hook, "post_fill");
-    fill_ = Mat{};
+    free_rev();
 
     // W-hoist (15x -> 1x): W is a pure function of rk_ (frozen while the
     // loop runs) and p/k_end, so the dense loop's clean+generate+normalize
@@ -90,6 +92,9 @@ class RDPACSparseCore {
     notify(hook, "rwl_post_norm");
     normalize_w();
 
+    std::vector<std::vector<int32_t>> dense_idx_tls(
+        static_cast<size_type>(omp_get_max_threads()),
+        std::vector<int32_t>(n_, -1));
     bool first = true;
     for (long long k = k_start_; k <= k_end_;
          k += static_cast<long long>(k_inc_)) {
@@ -100,25 +105,42 @@ class RDPACSparseCore {
       if (!first) normalize_rwl();
 
       const bool store = (k == static_cast<long long>(k_end_));
-      multiply_by_transpose(store);
+      multiply_by_transpose(store, dense_idx_tls);
 
       sum_identity_alpha(0.95f);
       if (first) notify(hook, "post_iter0");
       first = false;
     }
+    {
+      std::vector<std::vector<int32_t>>().swap(dense_idx_tls);
+    }
     notify(hook, "post_15iter");
+    std::vector<float>().swap(w_);
 
     normalize_rwl();
-    multiply_l1(rwl_);   // RWL x RWL -> prod_ (dense: dst = matrix)
+    prod_.assign(n_ * width_, 0.0f);
+    multiply_l1_out_of_place(rwl_);   // RWL x RWL -> prod_ (Gustavson scatter)
     notify(hook, "post_mult1");
-    multiply_l1(prod_);  // RWL x prod_ -> prod_ (dense in-place alias)
+    materialize_nz_val_and_free_rwl();
+    build_inv();
+    tmp_col_.assign(n_, 0.0f);
+    multiply_l1_inplace(prod_);       // RWL x prod_ -> prod_ (in-place alias)
     notify(hook, "post_mult2");
 
     copying_matrix_w_to_dbl();
+    std::vector<int32_t>().swap(inv_col_);
+    std::vector<uint16_t>().swap(inv_pos16_);
+    std::vector<uint32_t>().swap(inv_pos32_);
+    std::vector<float>().swap(tmp_col_);
+    std::vector<size_type>().swap(nz_rowptr_);
+    std::vector<uint32_t>().swap(nz_col_);
+    std::vector<uint16_t>().swap(nz_pos16_);
+    std::vector<uint32_t>().swap(nz_pos32_);
+    std::vector<float>().swap(nz_val_);
+
     sort_rows(true);
     notify(hook, "final");
   }
-
 
   size_type n() const { return n_; }
   size_type l() const { return l_; }
@@ -130,23 +152,125 @@ class RDPACSparseCore {
 
   int rk(size_type row, size_type pos) const { return rk_[index(row, pos)]; }
   float w(size_type row, size_type pos) const {
+    if (row >= n_) {
+      throw std::out_of_range("RDPAC w() row out of range");
+    }
     if (pos > static_cast<size_type>(k_end_)) {
       throw std::out_of_range("RDPAC w() position past k_end");
     }
+    if (w_.empty()) return 0.0f;
     return w_[w_index(row, pos)];
   }
-  float rwl(size_type row, size_type pos) const { return rwl_[index(row, pos)]; }
+  float rwl(size_type row, size_type pos) const {
+    if (row >= n_ || pos >= width_) {
+      throw std::out_of_range("RDPAC rwl() index out of range");
+    }
+    if (!rwl_.empty()) return rwl_[index(row, pos)];
+    if (row == 0 && pos == 0) return rwl00_;
+    if (nz_val_.empty() || nz_rowptr_.empty()) return 0.0f;
+    const NzRowView nz = nz_row_view(row);
+    const float* vals = nz_val_.data() + nz_rowptr_[row];
+    for (size_type idx = 0; idx < nz.len; ++idx) {
+      if (nz.pos_at(idx) == pos) return vals[idx];
+    }
+    return 0.0f;
+  }
   float prod(size_type row, size_type pos) const {
+    if (row >= n_ || pos >= width_) {
+      throw std::out_of_range("RDPAC prod() index out of range");
+    }
+    if (prod_.empty()) return 0.0f;
     return prod_[index(row, pos)];
   }
   float fill(size_type row, size_type col) const {
-    return fill_.get(static_cast<MatRow>(row), static_cast<MatCol>(col));
+    if (rev_rowptr_.empty() || row >= n_ || col >= n_) {
+      return 0.0f;
+    }
+    float direct = 0.0f;
+    for (size_type e = rev_rowptr_[col]; e < rev_rowptr_[col + 1]; ++e) {
+      if (rev_src_[e] == static_cast<uint32_t>(row)) {
+        direct = pow_pl_[rev_pos(e)];
+        break;
+      }
+    }
+    float mirror = 0.0f;
+    for (size_type e = rev_rowptr_[row]; e < rev_rowptr_[row + 1]; ++e) {
+      if (rev_src_[e] == static_cast<uint32_t>(col)) {
+        mirror = pow_pl_[rev_pos(e)];
+        break;
+      }
+    }
+    return direct + mirror;
   }
-  const std::vector<uint32_t>& nonzero(size_type row) const {
-    return nonzero_[row];
+  std::vector<uint32_t> nonzero(size_type row) const {
+    const NzRowView v = nz_row_view(row);
+    return std::vector<uint32_t>(v.cols, v.cols + v.len);
   }
 
  private:
+  struct RkView {
+    int* iptr = nullptr;
+    uint32_t* uptr = nullptr;
+    size_type len = 0;
+
+    explicit RkView(std::vector<int>& v)
+        : iptr(v.data()), uptr(nullptr), len(v.size()) {}
+    RkView(uint32_t* p, size_type n_elems)
+        : iptr(nullptr), uptr(p), len(n_elems) {}
+
+    size_type size() const { return len; }
+    bool is_null() const { return iptr == nullptr && uptr == nullptr; }
+
+    bool read_checked_int(size_type idx, int& out) const {
+      if (uptr != nullptr) {
+        const uint32_t v = uptr[idx];
+        if (v > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+          return false;
+        }
+        out = static_cast<int>(v);
+        return true;
+      }
+      out = iptr[idx];
+      return true;
+    }
+
+    int operator[](size_type idx) const {
+      return uptr != nullptr ? static_cast<int>(uptr[idx]) : iptr[idx];
+    }
+
+    void set(size_type idx, int val) {
+      if (uptr != nullptr) {
+        uptr[idx] = static_cast<uint32_t>(val);
+      } else {
+        iptr[idx] = val;
+      }
+    }
+  };
+
+  struct NzRowView {
+    const uint32_t* cols;
+    const uint32_t* pos32;
+    const uint16_t* pos16;
+    size_type len;
+    uint32_t pos_at(size_type idx) const noexcept {
+      return pos16 ? static_cast<uint32_t>(pos16[idx]) : pos32[idx];
+    }
+  };
+
+  NzRowView nz_row_view(size_type row) const noexcept {
+    if (nz_rowptr_.empty()) {
+      return {nullptr, nullptr, nullptr, 0};
+    }
+    const size_type begin = nz_rowptr_[row];
+    const size_type end = nz_rowptr_[row + 1];
+    const uint32_t* cols = nz_col_.data() + begin;
+    const uint16_t* pos16 =
+        nz_pos16_.empty() ? nullptr : nz_pos16_.data() + begin;
+    const uint32_t* pos32 =
+        nz_pos32_.empty() ? nullptr : nz_pos32_.data() + begin;
+    return {cols, pos32, pos16, end - begin};
+  }
+
   static size_type checked_mul(size_type a, size_type b, const char* what) {
     if (b != 0 && a > std::numeric_limits<size_type>::max() / b) {
       throw std::overflow_error(std::string("RDPAC overflow: ") + what);
@@ -160,41 +284,84 @@ class RDPACSparseCore {
         k_start_ > k_end_) {
       throw std::invalid_argument("Invalid RDPAC dimensions/parameters");
     }
-    if (rk_.size() != checked_mul(n_, width_, "ranked-list storage")) {
+    if (rk_.size() != checked_mul(n_, width_, "ranked-list storage") ||
+        rk_.is_null()) {
       throw std::invalid_argument("RDPAC ranked-list storage has wrong width");
     }
     if (!std::isfinite(p_) || !std::isfinite(pl_) || p_ < 0.0 || pl_ < 0.0) {
       throw std::invalid_argument("RDPAC p/pl must be finite and non-negative");
     }
-    // Positional-layout invariant: one slot per column per row. With unique
-    // ids, rk_[row*width+pos] IS the dense cell (row, col) -- required for
-    // inv_/dense_idx_ lookups and every positional copy to equal the dense
-    // by-column semantics (duplicates would make the dense cell a single
-    // shared slot, e.g. sumIdentityAlpha would apply alpha twice to it).
     if (width_ > n_) {
       throw std::invalid_argument(
           "RDPAC list width exceeds N (ids must be unique per row)");
     }
-    std::vector<int> seen(n_, -1);
-    for (size_type row = 0; row < n_; ++row) {
-      bool has_self = false;
-      for (size_type pos = 0; pos < width_; ++pos) {
-        const int col = rk_[index(row, pos)];
-        if (col < 0 || static_cast<size_t>(col) >= n_) {
-          throw std::invalid_argument("RDPAC rank id out of range");
+
+    enum class ValidateErr : uint8_t {
+      None = 0,
+      OutOfRange = 1,
+      Duplicate = 2,
+      MissingSelf = 3,
+    };
+    size_type best_row = n_;
+    ValidateErr best_err = ValidateErr::None;
+
+    #pragma omp parallel if (n_ >= 64)
+    {
+      std::vector<int> seen(n_, -1);
+      size_type local_best_row = n_;
+      ValidateErr local_err = ValidateErr::None;
+
+      #pragma omp for schedule(static)
+      for (long long row_ll = 0; row_ll < static_cast<long long>(n_); ++row_ll) {
+        const size_type row = static_cast<size_type>(row_ll);
+        if (local_err != ValidateErr::None && row >= local_best_row) {
+          continue;
         }
-        if (seen[col] == static_cast<int>(row)) {
-          throw std::invalid_argument("RDPAC duplicate id in ranked list row");
+        bool has_self = false;
+        ValidateErr row_err = ValidateErr::None;
+        for (size_type pos = 0; pos < width_; ++pos) {
+          int col = 0;
+          if (!rk_.read_checked_int(index(row, pos), col) || col < 0 ||
+              static_cast<size_t>(col) >= n_) {
+            row_err = ValidateErr::OutOfRange;
+            break;
+          }
+          if (seen[col] == static_cast<int>(row)) {
+            row_err = ValidateErr::Duplicate;
+            break;
+          }
+          seen[col] = static_cast<int>(row);
+          has_self = has_self || (col == static_cast<int>(row));
         }
-        seen[col] = static_cast<int>(row);
-        has_self = has_self || (col == static_cast<int>(row));
+        if (row_err == ValidateErr::None && !has_self) {
+          row_err = ValidateErr::MissingSelf;
+        }
+        if (row_err != ValidateErr::None && row < local_best_row) {
+          local_best_row = row;
+          local_err = row_err;
+        }
       }
-      // Checked here (serially) so the parallel sorts never have to throw
-      // from inside an OpenMP region; the legacy kernel would read one past
-      // the row and swap a neighbouring row's first element instead.
-      if (!has_self) {
+
+      if (local_err != ValidateErr::None) {
+        #pragma omp critical
+        {
+          if (local_best_row < best_row) {
+            best_row = local_best_row;
+            best_err = local_err;
+          }
+        }
+      }
+    }
+
+    switch (best_err) {
+      case ValidateErr::OutOfRange:
+        throw std::invalid_argument("RDPAC rank id out of range");
+      case ValidateErr::Duplicate:
+        throw std::invalid_argument("RDPAC duplicate id in ranked list row");
+      case ValidateErr::MissingSelf:
         throw std::invalid_argument("RDPAC query missing from ranked list");
-      }
+      case ValidateErr::None:
+        break;
     }
   }
 
@@ -207,111 +374,178 @@ class RDPACSparseCore {
     return row * static_cast<size_t>(k_end_ + 1) + pos;
   }
 
-  // ---- Phase S1: mirrored fill + first ranked-list sort --------------------
-  // Emission order is source asc, pos asc, direct then mirror (one allocator,
-  // serial). Builder V4 may reorder the two duplicate (row,col) records, but
-  // a two-term float sum is commutative, so the cell is bit-identical to the
-  // dense source-ascending accumulation for any input with <=2 contributions
-  // per cell (true when each row's first L ids are unique).
-  void fill_and_sort() {
-    // Row-block parallel emission, one allocator per thread. A cell receives
-    // at most two records (direct + mirror, ids are unique per row), and
-    // float addition is commutative, so the builder's (thread, emission)
-    // ordering yields the same summed value as the dense source-ascending
-    // accumulation regardless of the row partition.
-    const int max_threads = omp_get_max_threads();
-    std::vector<Mat::PaddedAllocator> allocators(max_threads);
-    std::vector<std::pair<Mat::size_type, Mat::size_type>> ranges(max_threads);
-
-    #pragma omp parallel
-    {
-      const int tid = omp_get_thread_num();
-      const int nt = omp_get_num_threads();
-      auto& allocator = *allocators[tid].ptr;
-      // Partition with the ACTUAL team size so every row is covered even
-      // when the runtime provides fewer threads than omp_get_max_threads().
-      const size_type chunk =
-          (n_ + static_cast<size_type>(nt) - 1) / static_cast<size_type>(nt);
-      const size_type r_start =
-          std::min(n_, static_cast<size_type>(tid) * chunk);
-      const size_type r_end =
-          std::min(n_, static_cast<size_type>(tid + 1) * chunk);
-      ranges[tid] = {static_cast<Mat::size_type>(r_start),
-                     static_cast<Mat::size_type>(r_end)};
-
-      for (size_type source = r_start; source < r_end; ++source) {
-        for (size_type pos = 0; pos < l_; ++pos) {
-          const size_t col_i =
-              static_cast<size_t>(rk_[index(source, pos)]);
-          const float value = static_cast<float>(std::pow(pl_, pos + 1));
-          auto* direct = allocator.allocate();
-          direct->row = static_cast<MatRow>(source);
-          direct->col = static_cast<MatCol>(col_i);
-          direct->value = value;
-          direct->is_set = false;
-          auto* mirror = allocator.allocate();
-          mirror->row = static_cast<MatCol>(col_i);
-          mirror->col = static_cast<MatCol>(source);
-          mirror->value = value;
-          mirror->is_set = false;
-        }
-      }
-    }
-    Mat::build_from_partial_results(fill_, allocators, ranges);
-    fill_nnz_ = fill_.nnz();
-    // copyingMatrixWToDBL after the fill is a no-op under zero-init (all
-    // pl-pow terms are >= 0), so nothing is replicated here.
-    sort_rows(false);
+  size_type rev_pos(size_type e) const {
+    return !rev_pos16_.empty() ? static_cast<size_type>(rev_pos16_[e])
+                               : static_cast<size_type>(rev_pos32_[e]);
   }
 
-  // Per-row inverse index (col -> position) for multiplyL1's m2(l,j) and
-  // multiplyByTranspostL's RWL(i,lidx) lookups. Rows are unique-column by
-  // construction (ranked lists), so lower_bound on this array is exact.
-  void build_inv() {
+  void free_rev() {
+    std::vector<size_type>{}.swap(rev_rowptr_);
+    std::vector<uint32_t>{}.swap(rev_src_);
+    std::vector<uint16_t>{}.swap(rev_pos16_);
+    std::vector<uint32_t>{}.swap(rev_pos32_);
+    std::vector<float>{}.swap(pow_pl_);
+  }
+
+  // ---- Phase S1: 2-pass flat reverse top-L CSR + first ranked-list sort ----
+  void fill_and_sort() {
+    pow_pl_.resize(l_);
+    for (size_type pos = 0; pos < l_; ++pos) {
+      pow_pl_[pos] = static_cast<float>(std::pow(pl_, pos + 1));
+    }
+
+    const size_type total_edges = n_ * l_;
+    rev_rowptr_.assign(n_ + 1, 0);
+
+    // Pass 1: parallel count of incoming top-L edges per col
     #pragma omp parallel for schedule(static)
     for (long long row_ll = 0; row_ll < static_cast<long long>(n_); ++row_ll) {
       const size_type row = static_cast<size_type>(row_ll);
-      auto& entries = inv_[row];
-      entries.clear();
-      entries.reserve(width_);
-      for (size_type pos = 0; pos < width_; ++pos) {
-        entries.emplace_back(rk_[index(row, pos)],
-                             static_cast<uint32_t>(pos));
+      const size_type base = row * width_;
+      for (size_type pos = 0; pos < l_; ++pos) {
+        const size_type col = static_cast<size_type>(rk_[base + pos]);
+        std::atomic_ref<size_type>(rev_rowptr_[col + 1])
+            .fetch_add(1, std::memory_order_relaxed);
       }
-      std::sort(entries.begin(), entries.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    // Serial prefix sum into rev_rowptr_
+    for (size_type col = 0; col < n_; ++col) {
+      rev_rowptr_[col + 1] += rev_rowptr_[col];
+    }
+
+    // Pass 2: parallel scatter of (uint32_t(row), pos) into reverse CSR
+    rev_src_.resize(total_edges);
+    const bool use_pos16 = (l_ <= 65535);
+    if (use_pos16) {
+      rev_pos16_.resize(total_edges);
+      std::vector<uint32_t>{}.swap(rev_pos32_);
+    } else {
+      rev_pos32_.resize(total_edges);
+      std::vector<uint16_t>{}.swap(rev_pos16_);
+    }
+
+    std::vector<size_type> write_cur(rev_rowptr_.begin(),
+                                     rev_rowptr_.begin() + n_);
+
+    #pragma omp parallel for schedule(static)
+    for (long long row_ll = 0; row_ll < static_cast<long long>(n_); ++row_ll) {
+      const size_type row = static_cast<size_type>(row_ll);
+      const size_type base = row * width_;
+      for (size_type pos = 0; pos < l_; ++pos) {
+        const size_type col = static_cast<size_type>(rk_[base + pos]);
+        const size_type dst =
+            std::atomic_ref<size_type>(write_cur[col])
+                .fetch_add(1, std::memory_order_relaxed);
+        rev_src_[dst] = static_cast<uint32_t>(row);
+        if (use_pos16) {
+          rev_pos16_[dst] = static_cast<uint16_t>(pos);
+        } else {
+          rev_pos32_[dst] = static_cast<uint32_t>(pos);
+        }
+      }
+    }
+
+    sort_rows(false);
+  }
+
+  // Flat SoA Eytzinger inverse index (col -> position) built after post_mult1
+  // for multiply_l1_inplace's prod(l, j) lookups.
+  static size_type eytzinger_fill(const std::pair<int32_t, uint32_t>* sorted,
+                                  size_type w, size_type k, size_type i,
+                                  int32_t* inv_col, uint16_t* inv_pos16,
+                                  uint32_t* inv_pos32) {
+    if (k <= w) {
+      i = eytzinger_fill(sorted, w, 2 * k, i, inv_col, inv_pos16, inv_pos32);
+      inv_col[k - 1] = sorted[i].first;
+      if (inv_pos16) {
+        inv_pos16[k - 1] = static_cast<uint16_t>(sorted[i].second);
+      } else {
+        inv_pos32[k - 1] = sorted[i].second;
+      }
+      ++i;
+      i = eytzinger_fill(sorted, w, 2 * k + 1, i, inv_col, inv_pos16, inv_pos32);
+    }
+    return i;
+  }
+
+  void build_inv() {
+    const size_type total = n_ * width_;
+    inv_col_.resize(total);
+    const bool use_pos16 = (width_ <= 65535);
+    if (use_pos16) {
+      inv_pos16_.resize(total);
+      std::vector<uint32_t>().swap(inv_pos32_);
+    } else {
+      inv_pos32_.resize(total);
+      std::vector<uint16_t>().swap(inv_pos16_);
+    }
+
+    #pragma omp parallel
+    {
+      std::vector<std::pair<int32_t, uint32_t>> entries(width_);
+      #pragma omp for schedule(static)
+      for (long long row_ll = 0; row_ll < static_cast<long long>(n_); ++row_ll) {
+        const size_type row = static_cast<size_type>(row_ll);
+        const size_type row_off = row * width_;
+        for (size_type pos = 0; pos < width_; ++pos) {
+          entries[pos] = {static_cast<int32_t>(rk_[row_off + pos]),
+                          static_cast<uint32_t>(pos)};
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        eytzinger_fill(entries.data(), width_, 1, 0,
+                       inv_col_.data() + row_off,
+                       use_pos16 ? inv_pos16_.data() + row_off : nullptr,
+                       use_pos16 ? nullptr : inv_pos32_.data() + row_off);
+      }
     }
   }
 
-  // Position of column col in row, or -1 when absent.
-  int find_pos(size_type row, int col) const {
-    const auto& entries = inv_[row];
-    const auto it = std::lower_bound(
-        entries.begin(), entries.end(), col,
-        [](const std::pair<int, uint32_t>& e, int c) { return e.first < c; });
-    if (it == entries.end() || it->first != col) return -1;
-    return static_cast<int>(it->second);
+  // Position of column col in row via 1-indexed Eytzinger BFS layout, or -1.
+  int find_pos_eytzinger(size_type row, int col) const noexcept {
+    const size_type row_off = row * width_;
+    const int32_t* row_col = inv_col_.data() + row_off;
+    const int32_t target = static_cast<int32_t>(col);
+    size_type k = 1;
+    while (k <= width_) {
+      __builtin_prefetch(row_col + (2 * k));
+      k = 2 * k + static_cast<size_type>(row_col[k - 1] < target);
+    }
+    k >>= (std::countr_zero(~k) + 1);
+    if (k > 0 && row_col[k - 1] == target) {
+      return inv_pos16_.empty()
+                 ? static_cast<int>(inv_pos32_[row_off + k - 1])
+                 : static_cast<int>(inv_pos16_[row_off + k - 1]);
+    }
+    return -1;
   }
 
-  // Dense kernelSortRankedLists: insertion sort (stable, strict <) over the
-  // score array, then swap the query id (first hit) into position 0.
-  // use_prod selects the score source: fill_ (S1) or prod_ (final sort).
-  // scores/cols are caller-provided per-thread scratch (reused across rows).
-  // All input invariants (id range, uniqueness, query presence) were checked
-  // in validate(), so this cannot throw inside an OpenMP region.
-  void sort_row(size_type row, bool use_prod, std::vector<float>& scores,
-                std::vector<int>& cols) {
-    scores.resize(width_);
-    cols.resize(width_);
+  void materialize_nz_val_and_free_rwl() {
+    nz_val_.resize(nonzero_count_);
+
+    #pragma omp parallel for schedule(static)
+    for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
+      const size_type i = static_cast<size_type>(i_ll);
+      const NzRowView nz = nz_row_view(i);
+      const size_type off = nz_rowptr_[i];
+      for (size_type idx = 0; idx < nz.len; ++idx) {
+        nz_val_[off + idx] = rwl_[index(i, nz.pos_at(idx))];
+      }
+    }
+    rwl00_ = rwl_.empty() ? 0.0f : rwl_[0];
+    std::vector<float>().swap(rwl_);
+  }
+
+  void sort_row_from_scores(size_type row, std::vector<float>& scores,
+                            std::vector<int>& cols,
+                            std::vector<std::pair<float, int>>& items) {
     bool has_nan = false;
     for (size_type pos = 0; pos < width_; ++pos) {
-      const int col = rk_[index(row, pos)];
-      cols[pos] = col;
-      scores[pos] = use_prod
-                        ? prod_[index(row, pos)]
-                        : fill_.get(static_cast<MatRow>(row),
-                                    static_cast<MatCol>(col));
-      if (std::isnan(scores[pos])) has_nan = true;
+      if (std::isnan(scores[pos])) {
+        has_nan = true;
+        break;
+      }
     }
 
     if (has_nan) {
@@ -328,7 +562,6 @@ class RDPACSparseCore {
         cols[i] = key_r;
       }
     } else {
-      thread_local std::vector<std::pair<float, int>> items;
       items.resize(width_);
       for (size_type pos = 0; pos < width_; ++pos) {
         items[pos] = {scores[pos], cols[pos]};
@@ -351,71 +584,99 @@ class RDPACSparseCore {
       std::swap(scores[0], scores[query]);
     }
     for (size_type pos = 0; pos < width_; ++pos) {
-      rk_[index(row, pos)] = cols[pos];
+      rk_.set(index(row, pos), cols[pos]);
     }
   }
 
   void sort_rows(bool use_prod) {
-    #pragma omp parallel
-    {
-      std::vector<float> scores;
-      std::vector<int> cols;
-      #pragma omp for schedule(static)
-      for (long long row_ll = 0; row_ll < static_cast<long long>(n_);
-           ++row_ll) {
-        sort_row(static_cast<size_type>(row_ll), use_prod, scores, cols);
+    if (use_prod) {
+      #pragma omp parallel
+      {
+        std::vector<float> scores(width_);
+        std::vector<int> cols(width_);
+        std::vector<std::pair<float, int>> items(width_);
+        #pragma omp for schedule(static)
+        for (long long row_ll = 0; row_ll < static_cast<long long>(n_);
+             ++row_ll) {
+          const size_type row = static_cast<size_type>(row_ll);
+          for (size_type pos = 0; pos < width_; ++pos) {
+            cols[pos] = rk_[index(row, pos)];
+            scores[pos] = prod_[index(row, pos)];
+          }
+          sort_row_from_scores(row, scores, cols, items);
+        }
       }
+    } else {
+      size_type fill_nnz_acc = 0;
+      #pragma omp parallel reduction(+:fill_nnz_acc)
+      {
+        std::vector<int32_t> pos_in_row(n_, -1);
+        std::vector<float> scores(width_);
+        std::vector<int> cols(width_);
+        std::vector<std::pair<float, int>> items(width_);
+        #pragma omp for schedule(static)
+        for (long long row_ll = 0; row_ll < static_cast<long long>(n_);
+             ++row_ll) {
+          const size_type row = static_cast<size_type>(row_ll);
+          const size_type base = row * width_;
+          for (size_type pos = 0; pos < width_; ++pos) {
+            const int col = rk_[base + pos];
+            pos_in_row[static_cast<size_type>(col)] = static_cast<int32_t>(pos);
+            cols[pos] = col;
+            scores[pos] = (pos < l_) ? pow_pl_[pos] : 0.0f;
+          }
+          const size_type e_begin = rev_rowptr_[row];
+          const size_type e_end = rev_rowptr_[row + 1];
+          for (size_type e = e_begin; e < e_end; ++e) {
+            const int32_t p = pos_in_row[rev_src_[e]];
+            if (p >= 0) {
+              scores[static_cast<size_type>(p)] += pow_pl_[rev_pos(e)];
+            }
+            if (p < 0 || static_cast<size_type>(p) >= l_) {
+              ++fill_nnz_acc;
+            }
+          }
+          for (size_type pos = 0; pos < width_; ++pos) {
+            pos_in_row[static_cast<size_type>(cols[pos])] = -1;
+          }
+          sort_row_from_scores(row, scores, cols, items);
+        }
+      }
+      fill_nnz_ = n_ * l_ + fill_nnz_acc;
     }
   }
 
   // ---- Phase S2: W generation + normalizations ----------------------------
-  // generatekNNMatrixW(curK): clean buffer, self=1 then pow overwrite at
-  // rk positions 0..k_end-1. Position k_end stays 0 (snapshot slot).
-  // Row-local writes: parallel safe.
   void generate_w() {
+    const size_type kend = static_cast<size_type>(k_end_);
+    w_.assign(n_ * (kend + 1), 0.0f);
+    std::vector<float> pow_p(kend);
+    for (size_type pos = 0; pos < kend; ++pos) {
+      pow_p[pos] = static_cast<float>(std::pow(p_, pos + 1));
+    }
     #pragma omp parallel for schedule(static)
     for (long long row_ll = 0; row_ll < static_cast<long long>(n_); ++row_ll) {
       const size_type row = static_cast<size_type>(row_ll);
-      for (size_type pos = 0; pos < static_cast<size_t>(k_end_); ++pos) {
-        w_[w_index(row, pos)] = static_cast<float>(std::pow(p_, pos + 1));
+      float* dst = w_.data() + w_index(row, 0);
+      for (size_type pos = 0; pos < kend; ++pos) {
+        dst[pos] = pow_p[pos];
       }
-      w_[w_index(row, static_cast<size_t>(k_end_))] = 0.0f;
+      dst[kend] = 0.0f;
     }
   }
 
-  // First iteration only: dense copyMatrices(W, RWL, curK) -- copies the
-  // first curK = k_end POSITIONS of W into RWL (upstream RDPAC.cpp:421 via
-  // copyMatrices :142; it is curK, NOT L). Cells at positions >= k_end stay
-  // 0 (cleanRWLMatrix) and cells at [L, k_end) keep the RAW pow(p, pos+1)
-  // values (normalizeMatrix only touches lim=L): multiplyByTranspostL reads
-  // them as RWL(i, lidx) for lidx at position >= L, and sumIdentityAlpha
-  // (full width) decays them by alpha every iteration. Validated against the
-  // K-a goldens captured from the ORIGINAL binary (ports/RDPAC/goldens) --
-  // a copy restricted to L diverges whenever K_END > L (the ledger's
-  // "K_END>L" fidelity item; see ports/RDPAC/REPORT.md).
   void copy_w_to_rwl() {
-    #pragma omp parallel
-    {
-      #pragma omp for schedule(static)
-      for (long long idx = 0; idx < static_cast<long long>(rwl_.size());
-           ++idx) {
-        rwl_[static_cast<size_t>(idx)] = 0.0f;
-      }
-      #pragma omp for schedule(static)
-      for (long long row_ll = 0; row_ll < static_cast<long long>(n_);
-           ++row_ll) {
-        const size_type row = static_cast<size_type>(row_ll);
-        for (size_type pos = 0; pos < static_cast<size_t>(k_end_); ++pos) {
-          rwl_[index(row, pos)] = w_[w_index(row, pos)];
-        }
+    rwl_.assign(n_ * width_, 0.0f);
+    #pragma omp parallel for schedule(static)
+    for (long long row_ll = 0; row_ll < static_cast<long long>(n_);
+         ++row_ll) {
+      const size_type row = static_cast<size_type>(row_ll);
+      for (size_type pos = 0; pos < static_cast<size_t>(k_end_); ++pos) {
+        rwl_[index(row, pos)] = w_[w_index(row, pos)];
       }
     }
   }
 
-  // normalizeMatrix(m, lim) -- float colsum, row-major, no zero guard
-  // (0/0 and x/0 reproduce the reference's NaN/Inf verbatim).
-  // The colsum accumulation stays SERIAL: its order (row asc, pos asc) is
-  // part of the float contract. The division is cell-local -> parallel.
   void normalize_rwl() {
     std::vector<float> sums(n_, 0.0f);
     for (size_type row = 0; row < n_; ++row) {
@@ -453,73 +714,105 @@ class RDPACSparseCore {
   }
 
   // ---- Phase S3: masked diffusion (multiplyByTranspostL[StoreList]) -------
-  // Rows are independent: row i reads only RWL row i and the read-only W,
-  // and writes only RWL row i (and its own nonzero_/nz_pos_ lists). Dense
-  // scratch becomes per-thread (dense_idx + tmp_line), so the computation
-  // order per row is unchanged -> bit-exact at any thread count.
-  void multiply_by_transpose(bool store_list) {
+  void multiply_by_transpose(
+      bool store_list, std::vector<std::vector<int32_t>>& dense_idx_tls) {
     nonzero_count_ = 0;
+    std::vector<size_type> nz_counts;
+    if (store_list) {
+      nz_counts.resize(n_, 0);
+    }
+
     #pragma omp parallel
     {
-      std::vector<int32_t> dense_idx(n_, -1);
-      std::vector<float> tmp_line(n_, 0.0f);
+      std::vector<int32_t>& dense_idx =
+          dense_idx_tls[static_cast<size_type>(omp_get_thread_num())];
+      std::vector<float> row_out(l_, 0.0f);
       #pragma omp for schedule(static)
       for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
         const size_type i = static_cast<size_type>(i_ll);
+        const size_type row_off = index(i, 0);
+        const float* rwl_i = rwl_.data() + row_off;
         for (size_type pos = 0; pos < width_; ++pos) {
-          dense_idx[static_cast<size_t>(rk_[index(i, pos)])] =
+          dense_idx[static_cast<size_t>(rk_[row_off + pos])] =
               static_cast<int32_t>(pos);
         }
 
         for (size_type j = 0; j < l_; ++j) {
-          const size_t jidx = static_cast<size_t>(rk_[index(i, j)]);
+          const size_t jrow = static_cast<size_t>(rk_[row_off + j]);
+          const size_type j_off = index(jrow, 0);
+          const float* w_j = w_.data() + w_index(jrow, 0);
           float acc = 0.0f;
           for (int lk = 0; lk < k_end_; ++lk) {
-            const size_t jrow = jidx;  // W row = neighbor id
-            const size_t lidx = static_cast<size_t>(
-                rk_[index(jrow, static_cast<size_t>(lk))]);
+            const size_t lidx =
+                static_cast<size_t>(rk_[j_off + static_cast<size_t>(lk)]);
             const int32_t ipos = dense_idx[lidx];
             const float rw =
-                (ipos >= 0) ? rwl_[index(i, static_cast<size_t>(ipos))]
-                            : 0.0f;
-            const float wv = w_[w_index(jrow, static_cast<size_t>(lk))];
+                (ipos >= 0) ? rwl_i[static_cast<size_t>(ipos)] : 0.0f;
+            const float wv = w_j[static_cast<size_t>(lk)];
             acc += rw * wv;
           }
-          tmp_line[jidx] = acc;
+          row_out[j] = acc;
         }
 
+        float* rwl_out = rwl_.data() + row_off;
         if (store_list) {
-          nonzero_[i].clear();
-          nz_pos_[i].clear();
+          size_type cnt = 0;
           for (size_type j = 0; j < l_; ++j) {
-            const size_t jidx = static_cast<size_t>(rk_[index(i, j)]);
-            if (tmp_line[jidx] > 0.0f) {
-              nonzero_[i].push_back(static_cast<uint32_t>(jidx));
-              nz_pos_[i].push_back(static_cast<uint32_t>(j));
-            }
+            const float val = row_out[j];
+            rwl_out[j] = val;
+            if (val > 0.0f) ++cnt;
           }
-        }
-
-        for (size_type j = 0; j < l_; ++j) {
-          const size_t jidx = static_cast<size_t>(rk_[index(i, j)]);
-          rwl_[index(i, j)] = tmp_line[jidx];
+          nz_counts[i] = cnt;
+        } else {
+          for (size_type j = 0; j < l_; ++j) {
+            rwl_out[j] = row_out[j];
+          }
         }
 
         for (size_type pos = 0; pos < width_; ++pos) {
-          dense_idx[static_cast<size_t>(rk_[index(i, pos)])] = -1;
+          dense_idx[static_cast<size_t>(rk_[row_off + pos])] = -1;
         }
       }
     }
+
     if (store_list) {
+      nz_rowptr_.resize(n_ + 1);
+      nz_rowptr_[0] = 0;
       for (size_type i = 0; i < n_; ++i) {
-        nonzero_count_ += nonzero_[i].size();
+        nz_rowptr_[i + 1] = nz_rowptr_[i] + nz_counts[i];
+      }
+      nonzero_count_ = nz_rowptr_[n_];
+      nz_col_.resize(nonzero_count_);
+      const bool use_u16 = (l_ <= 65535);
+      if (use_u16) {
+        nz_pos16_.resize(nonzero_count_);
+        std::vector<uint32_t>().swap(nz_pos32_);
+      } else {
+        nz_pos32_.resize(nonzero_count_);
+        std::vector<uint16_t>().swap(nz_pos16_);
+      }
+
+      #pragma omp parallel for schedule(static)
+      for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
+        const size_type i = static_cast<size_type>(i_ll);
+        size_type out = nz_rowptr_[i];
+        const size_type row_off = index(i, 0);
+        const float* rwl_i = rwl_.data() + row_off;
+        for (size_type j = 0; j < l_; ++j) {
+          if (rwl_i[j] > 0.0f) {
+            nz_col_[out] = static_cast<uint32_t>(rk_[row_off + j]);
+            if (use_u16) {
+              nz_pos16_[out] = static_cast<uint16_t>(j);
+            } else {
+              nz_pos32_[out] = static_cast<uint32_t>(j);
+            }
+            ++out;
+          }
+        }
       }
     }
   }
 
-  // sumIdentityAlpha: non-diagonal is float*alpha; the diagonal promotes to
-  // double (1.0*(1.0-alpha)) exactly as the reference expression does.
-  // Row-local writes -> parallel safe, order unchanged.
   void sum_identity_alpha(float alpha) {
     #pragma omp parallel for schedule(static)
     for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
@@ -539,15 +832,82 @@ class RDPACSparseCore {
   }
 
   // ---- Phase S5: multiplyL1 (two calls) ------------------------------------
-  // m1 is always RWL; m2 is RWL (first call) or prod_ (second call, dense
-  // in-place alias matrix<-matrix). For each jc the dense code computes every
-  // tmpColumn[i] (phase 1, read-only w.r.t. dst) BEFORE writing any dst cell
-  // (phase 2). The parallel version keeps that two-phase structure with a
-  // barrier per jc, so the in-place dependency jc -> jc+1 is preserved and
-  // each tmp_col_[i] keeps its exact nonzero_[i] accumulation order.
-  // tmp_col_ is written once per i in phase 1 and read in phase 2 (barrier
-  // provides visibility); per-i values are thread-independent.
-  void multiply_l1(const std::vector<float>& m2) {
+  // Call #1: out-of-place RWL x m2 -> prod_ via row-wise Gustavson scatter.
+  void multiply_l1_out_of_place(const std::vector<float>& m2) {
+    const size_type eff_w =
+        std::min(width_, std::max(l_, static_cast<size_type>(k_end_)));
+
+    #pragma omp parallel
+    {
+      std::vector<int32_t> pos_in_i(n_, -1);
+      std::vector<float> row_acc(width_, 0.0f);
+
+      #pragma omp for schedule(static)
+      for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
+        const size_type i = static_cast<size_type>(i_ll);
+        const NzRowView nz = nz_row_view(i);
+
+        bool row_ok = true;
+        for (size_type idx = 0; idx < nz.len; ++idx) {
+          const float v1 = rwl_[index(i, nz.pos_at(idx))];
+          if (!std::isfinite(v1) || std::signbit(v1)) {
+            row_ok = false;
+            break;
+          }
+        }
+
+        if (!row_ok) {
+          for (size_type jc = 0; jc < width_; ++jc) {
+            const int j = rk_[index(i, jc)];
+            float acc = 0.0f;
+            for (size_type idx = 0; idx < nz.len; ++idx) {
+              const size_type l = nz.cols[idx];
+              const float v1 = rwl_[index(i, nz.pos_at(idx))];
+              float v2 = 0.0f;
+              const size_type l_off = index(l, 0);
+              for (size_type pl = 0; pl < width_; ++pl) {
+                if (rk_[l_off + pl] == j) {
+                  v2 = m2[l_off + pl];
+                  break;
+                }
+              }
+              acc += v1 * v2;
+            }
+            prod_[index(i, jc)] = acc;
+          }
+          continue;
+        }
+
+        const size_type i_off = index(i, 0);
+        for (size_type jc = 0; jc < width_; ++jc) {
+          pos_in_i[static_cast<size_t>(rk_[i_off + jc])] =
+              static_cast<int32_t>(jc);
+          row_acc[jc] = 0.0f;
+        }
+
+        for (size_type idx = 0; idx < nz.len; ++idx) {
+          const size_type l = nz.cols[idx];
+          const float v1 = rwl_[i_off + nz.pos_at(idx)];
+          const size_type l_off = index(l, 0);
+          const float* m2_l = &m2[l_off];
+          for (size_type pl = 0; pl < eff_w; ++pl) {
+            const int32_t jc = pos_in_i[static_cast<size_t>(rk_[l_off + pl])];
+            if (jc >= 0) {
+              row_acc[static_cast<size_t>(jc)] += v1 * m2_l[pl];
+            }
+          }
+        }
+
+        for (size_type jc = 0; jc < width_; ++jc) {
+          prod_[i_off + jc] = row_acc[jc];
+          pos_in_i[static_cast<size_t>(rk_[i_off + jc])] = -1;
+        }
+      }
+    }
+  }
+
+  // Call #2: in-place RWL x prod_ -> prod_.
+  void multiply_l1_inplace(std::vector<float>& prod) {
     #pragma omp parallel
     {
       for (size_type jc = 0; jc < width_; ++jc) {
@@ -555,16 +915,15 @@ class RDPACSparseCore {
         for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
           const size_type i = static_cast<size_type>(i_ll);
           const int j = rk_[index(i, jc)];
+          const NzRowView nz = nz_row_view(i);
+          const float* vals = nz_val_.data() + nz_rowptr_[i];
           float acc = 0.0f;
-          for (size_t idx = 0; idx < nonzero_[i].size(); ++idx) {
-            const size_t l = nonzero_[i][idx];
-            // m1(i, l): position recorded at store time (row i, column l).
-            const float v1 = rwl_[index(i, nz_pos_[i][idx])];
-            // m2(l, j): row l, column j -- inverse index (or 0 when the
-            // column is outside row l's list, matching the dense zero cell).
-            const int pj = find_pos(l, j);
+          for (size_type idx = 0; idx < nz.len; ++idx) {
+            const size_type l = nz.cols[idx];
+            const float v1 = vals[idx];
+            const int pj = find_pos_eytzinger(l, j);
             const float v2 =
-                (pj >= 0) ? m2[index(l, static_cast<size_t>(pj))] : 0.0f;
+                (pj >= 0) ? prod[index(l, static_cast<size_t>(pj))] : 0.0f;
             acc += v1 * v2;
           }
           tmp_col_[i] = acc;
@@ -573,15 +932,12 @@ class RDPACSparseCore {
         #pragma omp for schedule(static)
         for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
           const size_type i = static_cast<size_type>(i_ll);
-          // dst(i, rk(i,jc)) is stored positionally at (i,jc).
           prod_[index(i, jc)] = tmp_col_[i];
         }
       }
     }
   }
 
-  // copyingMatrixWToDBL: verbatim guard; products of nonnegative RWL are
-  // >=0, so this normally is a no-op but is kept for parity. Cell-local.
   void copying_matrix_w_to_dbl() {
     #pragma omp parallel for schedule(static)
     for (long long i_ll = 0; i_ll < static_cast<long long>(n_); ++i_ll) {
@@ -596,23 +952,33 @@ class RDPACSparseCore {
     }
   }
 
-  // Full pipeline, exact order of run_reference_pipeline() -- see the public
-  // run() above (this comment anchors the phase-kernel section).
-
-
-
-
-  std::vector<int>& rk_;
+  RkView rk_;
   size_type n_, l_, width_;
   double p_, pl_;
   int k_start_, k_inc_, k_end_;
   std::vector<float> w_, rwl_, prod_;
-  std::vector<std::vector<uint32_t>> nonzero_;
-  std::vector<std::vector<uint32_t>> nz_pos_;
-  size_type nonzero_count_{0};
+
+  // Phase 2: 2-pass flat reverse top-L CSR (freed after post_fill)
+  std::vector<size_type> rev_rowptr_;
+  std::vector<uint32_t> rev_src_;
+  std::vector<uint16_t> rev_pos16_;
+  std::vector<uint32_t> rev_pos32_;
+  std::vector<float> pow_pl_;
   size_type fill_nnz_ = 0;
-  Mat fill_;
-  std::vector<std::vector<std::pair<int, uint32_t>>> inv_;
+
+  // Phase 3: 2-pass flat nonzero CSR (freed after post_mult2)
+  std::vector<size_type> nz_rowptr_;
+  std::vector<uint32_t> nz_col_;
+  std::vector<uint16_t> nz_pos16_;
+  std::vector<uint32_t> nz_pos32_;
+  size_type nonzero_count_{0};
+
+  // Phase 1: materialized nonzero RWL values + flat SoA Eytzinger inverse index
+  std::vector<float> nz_val_;
+  float rwl00_ = 0.0f;
+  std::vector<int32_t> inv_col_;
+  std::vector<uint16_t> inv_pos16_;
+  std::vector<uint32_t> inv_pos32_;
   std::vector<float> tmp_col_;
 };
 

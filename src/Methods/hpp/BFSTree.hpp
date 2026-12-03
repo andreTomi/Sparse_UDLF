@@ -131,20 +131,12 @@ class BFSTree : public Method {
         total, sizeof(uint32_t), "loaded rank-list bytes");
     BFSTreeCore::preflight_memory(static_cast<size_t>(n), stride, k,
                                   budgetBytes, loaderRankBytes);
-    std::vector<int> rk(total);
-    for (size_t i = 0; i < total; ++i) {
-      const uint32_t id = (*rkLists)[i];
-      if ((size_t)id >= (size_t)n)
-        throw std::runtime_error("BFSTree: rank ID out of range");
-      rk[i] = static_cast<int>(id);
-    }
 
-    BFSTreeCore core(rk, static_cast<size_t>(n), stride, k, b, budgetBytes,
-                     loaderRankBytes);
+    // === PHASE 4 BEGIN ===
+    BFSTreeCore core(&(*rkLists)[0], total, static_cast<size_t>(n), stride, k,
+                     b, budgetBytes, loaderRankBytes);
     core.run();
-
-    for (size_t i = 0; i < total; ++i)
-      (*rkLists)[i] = static_cast<uint32_t>(rk[i]);
+    // === PHASE 4 END ===
 
     logMessage("[BFSTree] sparse carrier finished (W touched=" +
                std::to_string(core.w_touched()) + ", W nnz=" +

@@ -107,10 +107,6 @@ class RDPAC : public Method {
   }
 
   void execute() override {
-    // Sparse pipeline: copy the framework's VirtualArray ranked lists into
-    // the core's positional vector, run the parity-validated serial kernel,
-    // and copy back. The copy (N*listWidth ints, 115 MB on ALOI) is dwarfed
-    // by the N^2 dense matrices the legacy code required (41.5 GB).
     const size_t stride = static_cast<size_t>(listWidth);
     const size_t total = static_cast<size_t>(n) * stride;
     if (static_cast<size_t>(rkLists->size()) != total) {
@@ -122,18 +118,12 @@ class RDPAC : public Method {
           std::to_string(stride) + "); check the input file width");
     }
 
-    std::vector<int> rk(total);
-    for (size_t i = 0; i < total; ++i) {
-      rk[i] = static_cast<int>((*rkLists)[i]);
-    }
-
-    RDPACSparseCore core(rk, static_cast<size_t>(n), static_cast<size_t>(l),
-                         stride, p, pl, kStart, kInc, kEnd);
+    // === PHASE 4 BEGIN ===
+    RDPACSparseCore core(&(*rkLists)[0], total, static_cast<size_t>(n),
+                         static_cast<size_t>(l), stride, p, pl, kStart, kInc,
+                         kEnd);
     core.run();
-
-    for (size_t i = 0; i < total; ++i) {
-      (*rkLists)[i] = static_cast<uint32_t>(rk[i]);
-    }
+    // === PHASE 4 END ===
     logMessage("[RDPAC] Sparse pipeline finished (fill nnz=" +
                std::to_string(core.fill_nnz()) +
                ", nonzero=" + std::to_string(core.nonzero_count()) + ")");
