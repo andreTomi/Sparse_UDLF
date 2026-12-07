@@ -12,6 +12,7 @@
 #ifndef BFSTREE_CORE_HPP
 #define BFSTREE_CORE_HPP
 
+#include "Core/hpp/RankMetrics.hpp"
 #include "Core/hpp/RkView.hpp"
 #include "Core/hpp/SparseMatrix.hpp"
 
@@ -1372,20 +1373,6 @@ class BFSTreeCore {
     });
   }
 
-  float rbo(size_t i1, size_t i2) const {
-    const float p = 0.7f;
-    float result = 0.0f;
-    for (int depth = 1; depth <= topK_; ++depth) {
-      float inter = 0.0f;
-      for (int i = 0; i < depth; ++i)
-        for (int j = 0; j < depth; ++j)
-          if (rk_[i1 * l_ + (size_t)i] == rk_[i2 * l_ + (size_t)j])
-            inter += 1.0f;
-      result += std::pow(p, depth - 1) * (inter / depth);
-    }
-    return (1.0f - p) * result;
-  }
-
   void compute_rank_correlation() {
     const size_t map_bytes = checked_add(
         checked_mul(checked_mul(n_, (size_t)topK_ + 1, "RBO map entries"),
@@ -1405,7 +1392,7 @@ class BFSTreeCore {
       imgCor_[q][(int)q] = 1.0f;
       for (int pos = 0; pos < topK_; ++pos) {
         const int img = rk_[q * l_ + (size_t)pos];
-        imgCor_[q][img] = rbo(q, (size_t)img);
+        imgCor_[q][img] = RankMetrics::rbo(rk_, q * l_, rk_, (size_t)img * l_, topK_, 0.7f);
       }
     });
   }

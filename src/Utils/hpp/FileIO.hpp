@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -53,7 +54,7 @@ class FileIO {
     
     DataProvider &dp = DataProvider::getInstance();
     VirtualArray<uint32_t> &rkLists = dp.getRkLists();
-    int l = rkLists.size() / n;
+    const size_t l = rkLists.size() / n;
     std::string inputFilepath = ConfigProvider::getInstance().getConfig().input->inputFile;
 
     // Read input file for ranked lists
@@ -85,32 +86,14 @@ class FileIO {
     std::string matrixBuffer, rankedListsBuffer;
     matrixBuffer.reserve(BUFFER_SIZE);
     rankedListsBuffer.reserve(BUFFER_SIZE);
+    std::vector<float> rowValues(n);
+    std::string matrixRow;
 
     // Process each row
     for (size_t row = 0; row < n; ++row) {
       const size_t row_offset = row * l;
 
-      // Temporary storage for this row's distance values
-      std::vector<uint32_t> rowDistances(n, 0);
-
-      // Compute distance matrix row from ranked list
-      for (uint32_t rank = 0; rank < l; ++rank) {
-        const uint32_t img = rkLists[row_offset + rank];
-        const uint32_t current = rowDistances[img];
-        const uint32_t sum = current + rank;
-        rowDistances[img] = (sum >= l) ? (sum - l) : 0;
-      }
-
-      // Write distance matrix row to buffer
-      std::string matrixRow;
-      matrixRow.reserve(n * 12);
-      for (size_t col = 0; col < n; ++col) {
-        matrixRow += std::to_string(rowDistances[col]);
-        if (col < n - 1) {
-          matrixRow += ' ';
-        }
-      }
-      matrixRow += '\n';
+      formatMatrixRow(rkLists, row_offset, l, false, rowValues, matrixRow);
 
       if (matrixBuffer.size() + matrixRow.size() > BUFFER_SIZE) {
         matrixFile.write(matrixBuffer.data(), matrixBuffer.size());
@@ -173,34 +156,28 @@ class FileIO {
     if (ec) throw std::runtime_error("Failed to create output dir for: " + filepath + ": " + ec.message());
   }
 
-  // Fix #8 helper: MATRIX output writes ONLY the matrix to OUTPUT_FILE_PATH.
   static void generateDistanceMatrix(const std::string &matrixFilepath, int n) {
+    generateMatrix(matrixFilepath, n, "DIST");
+  }
+
+  // MATRIX output writes only the matrix to OUTPUT_FILE_PATH.
+  static void generateMatrix(const std::string &matrixFilepath, int n,
+                             const std::string &matrixType) {
     DataProvider &dp = DataProvider::getInstance();
-    VirtualArray<uint32_t> &rkLists = dp.getRkLists();
+    const auto &rkLists = dp.getRkLists();
     const size_t l = rkLists.size() / static_cast<size_t>(n);
+    const bool similarity = matrixType == "SIM";
     ensureParentDir(matrixFilepath);
     std::ofstream matrixFile(matrixFilepath, std::ios::binary);
     if (!matrixFile) throw std::runtime_error("Failed to open matrix output file: " + matrixFilepath);
     constexpr size_t BUFFER_SIZE = 65536;
     std::string buffer;
     buffer.reserve(BUFFER_SIZE);
-    std::vector<uint32_t> rowDistances;
+    std::vector<float> rowValues(static_cast<size_t>(n));
+    std::string matrixRow;
     for (int row = 0; row < n; ++row) {
       const size_t row_offset = static_cast<size_t>(row) * l;
-      rowDistances.assign(static_cast<size_t>(n), 0);
-      for (size_t rank = 0; rank < l; ++rank) {
-        const uint32_t img = rkLists[row_offset + rank];
-        if (img >= rowDistances.size()) continue;
-        const uint32_t sum = rowDistances[img] + static_cast<uint32_t>(rank);
-        rowDistances[img] = (sum >= l) ? (sum - static_cast<uint32_t>(l)) : 0;
-      }
-      std::string matrixRow;
-      matrixRow.reserve(static_cast<size_t>(n) * 12);
-      for (int col = 0; col < n; ++col) {
-        matrixRow += std::to_string(rowDistances[static_cast<size_t>(col)]);
-        if (col < n - 1) matrixRow += ' ';
-      }
-      matrixRow += '\n';
+      formatMatrixRow(rkLists, row_offset, l, similarity, rowValues, matrixRow);
       if (buffer.size() + matrixRow.size() > BUFFER_SIZE) {
         matrixFile.write(buffer.data(), buffer.size());
         buffer.clear();
@@ -265,6 +242,34 @@ class FileIO {
     if (!buffer.empty()) {
       file.write(buffer.data(), buffer.size());
     }
+  }
+
+ private:
+  static void formatMatrixRow(const VirtualArray<uint32_t> &ranks, size_t offset,
+                              size_t width, bool similarity,
+                              std::vector<float> &values, std::string &line) {
+    std::fill(values.begin(), values.end(), similarity ? 0.0f : static_cast<float>(width));
+    for (size_t rank = 0; rank < width; ++rank) {
+      const uint32_t id = ranks[offset + rank];
+      if (id >= values.size()) continue;
+      const float weight = static_cast<float>(width - rank);
+      // UDLF 1.70 accumulates distance updates and assigns similarity updates.
+      if (similarity) {
+        values[id] = weight;
+      } else {
+        values[id] -= weight;
+      }
+    }
+
+    line.clear();
+    for (float value : values) {
+      if (!line.empty()) line += ' ';
+      char token[32];
+      const auto converted = std::to_chars(token, token + sizeof(token), value,
+                                           std::chars_format::general, 6);
+      line.append(token, converted.ptr);
+    }
+    line += '\n';
   }
 };
 

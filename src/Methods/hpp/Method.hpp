@@ -93,8 +93,10 @@ class Method {
     const std::string outFormat = config.output->fileFormat;
     if (config.output->outputFile) {
       if (outFormat == "MATRIX") {
-        std::cout << "\n[Distance Matrix] Writing to output file: " << outPath << std::endl;
-        FileIO::generateDistanceMatrix(outPath, n);
+        const auto &matrixType = config.output->matrixType;
+        std::cout << "\n[" << (matrixType == "SIM" ? "Similarity" : "Distance")
+                  << " Matrix] Writing to output file: " << outPath << std::endl;
+        FileIO::generateMatrix(outPath, n, matrixType);
       } else {
         std::cout << "\n[Ranked Lists] Writing to output file: " << outPath << std::endl;
         FileIO::writeRankedListsToFile(outPath, n);
