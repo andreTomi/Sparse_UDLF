@@ -20,7 +20,7 @@ class Validator {
         {"UDL_TASK", {"UDL", {"UDL", "FUSION"}, true}},
         // RFE (RFECore carrier): registered in Method.cpp as "RFE".
         // RDPAC (RDPACSparseCore carrier): registered as "RDPAC".
-        {"UDL_METHOD", {"CPRR_SPARSE", {"CPRR_SPARSE", "BFSTree", "LHRR_SPARSE", "RDPAC", "RFE"}, true}},
+        {"UDL_METHOD", {"CPRR_SPARSE", {"CPRR_SPARSE", "BFSTree", "LHRR_SPARSE", "RDPAC", "RFE", "RLRECOM"}, true}},
 
         // Input settings
         {"SIZE_DATASET", {1400, {}, true}},
@@ -76,6 +76,12 @@ class Validator {
         {"PARAM_RDPAC_K_START", {1, {}, false}},
         {"PARAM_RDPAC_K_INC", {1, {}, false}},
         {"PARAM_RDPAC_K_END", {15, {}, false}},
+
+        // RLRECOM Parameters (legacy single-descriptor defaults)
+        {"PARAM_RLRECOM_L", {400, {}, false}},
+        {"PARAM_RLRECOM_K", {8, {}, false}},
+        {"PARAM_RLRECOM_LAMBDA", {2.0, {}, false}},
+        {"PARAM_RLRECOM_EPSILON", {0.0125, {}, false}},
 
         // RFE Parameters
         {"PARAM_RFE_K", {20, {}, false}},

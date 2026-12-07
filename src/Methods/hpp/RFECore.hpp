@@ -70,6 +70,8 @@ class RFECore {
   using idx_t = M::size_type;
   using offset_t = M::offset_type;
   using Triplet = M::Triplet;
+  static_assert(std::numeric_limits<offset_t>::digits >= 64,
+                "RFE requires 64-bit CSR offsets for the F6 Gram matrix");
 
   // The caller owns the row-major N*L ranking and keeps its backing stable
   // for the lifetime of the core. Sorting writes through to that backing.
@@ -732,11 +734,10 @@ void f4_combine_reverse_emb() {
       for (std::size_t i = r0; i < r1; ++i) {
         acc.clear();
         // ---- pass 1: candidate discovery (the union) ----
-        // qs_ is ascending in sorted_ee POSITION, i.e. the legacy's q order.
-        const std::vector<std::uint32_t>& qs = inv_of_col_[(idx_t)i];
+        // Queries are stored in sorted_ee order, i.e. the legacy's q order.
+        const auto& queries = inv_of_col_[(idx_t)i];
         const double ta = prof ? omp_get_wtime() : 0.0;
-        for (std::uint32_t t : qs) {
-          const int q = sorted_ee_[(std::size_t)t];
+        for (int q : queries) {
           for (const int j : sorted_emb_[(std::size_t)q]) acc.add_candidate((idx_t)j);
         }
         const double tb = prof ? omp_get_wtime() : 0.0;
@@ -750,8 +751,7 @@ void f4_combine_reverse_emb() {
         const double tc = prof ? omp_get_wtime() : 0.0;
         if (prof) p_uniq[(std::size_t)tid] += (long long)acc.size();
         // ---- pass 2: accumulation, q visited in sorted_ee order ----
-        for (std::uint32_t t : qs) {
-          const int q = sorted_ee_[(std::size_t)t];
+        for (int q : queries) {
           const float wi = ee_[(std::size_t)q];
           const float vi = emb_.get((idx_t)q, (idx_t)i);
           for (const int j : sorted_emb_[(std::size_t)q]) {
@@ -765,8 +765,8 @@ void f4_combine_reverse_emb() {
         }
         const double td = prof ? omp_get_wtime() : 0.0;
         if (prof) {
-          for (std::uint32_t t : qs) p_inn[(std::size_t)tid] +=
-              (long long)sorted_emb_[(std::size_t)sorted_ee_[(std::size_t)t]].size();
+          for (int q : queries)
+            p_inn[(std::size_t)tid] += (long long)sorted_emb_[(std::size_t)q].size();
         }
         // Columns are already ascending and unique after finalize_candidates(),
         // and pass 2 never inserts, so the emission order is strictly ascending:
@@ -856,13 +856,23 @@ void f4_combine_reverse_emb() {
     build_inc_elems_l();
   }
 
+  // Slot zero is zero; each following slot starts as the previous row's
+  // cell count. Build absolute CSR offsets without narrowing to an ID type.
+  static void f6_prefix_row_counts(std::vector<offset_t>& row_ptr) {
+    for (std::size_t i = 1; i < row_ptr.size(); ++i) {
+      if (row_ptr[i] > std::numeric_limits<offset_t>::max() - row_ptr[i - 1])
+        throw std::length_error("RFE F6 CSR size overflow");
+      row_ptr[i] += row_ptr[i - 1];
+    }
+  }
+
   void f6_build_gram_bounded(double t_f6_0, double t_inv_0,
                              double t_inv_1) {
     const bool prof = f6prof_.enabled;
     const int nt = omp_get_max_threads();
     const std::size_t n = (std::size_t)n_;
     const std::size_t chunk = (n + (std::size_t)nt - 1) / (std::size_t)nt;
-    std::vector<std::size_t> row_counts(n, 0);
+    std::vector<offset_t> row_ptr(n + 1, 0);
     std::vector<RowAcc> accs((std::size_t)nt);
     std::vector<double> p_disc((std::size_t)nt, 0.0);
     std::vector<double> p_sort((std::size_t)nt, 0.0);
@@ -876,10 +886,9 @@ void f4_combine_reverse_emb() {
                         std::size_t row, int tid, RowAcc& acc,
                         bool count_candidates) {
       acc.clear();
-      const auto& qs = inv_of_col_[(idx_t)row];
+      const auto& queries = inv_of_col_[(idx_t)row];
       const double t0 = prof ? omp_get_wtime() : 0.0;
-      for (std::uint32_t t : qs) {
-        const int q = sorted_ee_[(std::size_t)t];
+      for (int q : queries) {
         for (const int col : sorted_emb_[(std::size_t)q])
           acc.add_candidate((idx_t)col);
       }
@@ -905,43 +914,35 @@ void f4_combine_reverse_emb() {
       const std::size_t r1 = std::min(n, (std::size_t)(c + 1) * chunk);
       for (std::size_t row = r0; row < r1; ++row) {
         discover(row, tid, acc, true);
-        row_counts[row] = acc.size();
+        row_ptr[row + 1] = acc.size();
         acc.clear();
       }
     }
     trace_memory_boundary("F6_SUPPORT_COUNTED", nullptr,
-                          row_counts.capacity() * sizeof(std::size_t));
+                          row_ptr.capacity() * sizeof(offset_t));
     if (runprof_.enabled)
       capture_run_memory(runprof_.rss_f6_prealloc_done_kb,
                          runprof_.peak_f6_prealloc_done_kb);
 
-    std::vector<offset_t> row_ptr(n + 1, 0);
-    std::size_t total = 0;
-    for (std::size_t row = 0; row < n; ++row) {
-      if (row_counts[row] > std::numeric_limits<std::size_t>::max() - total)
-        throw std::length_error("RFE F6 CSR size overflow");
-      total += row_counts[row];
-      if (total > std::numeric_limits<offset_t>::max())
-        throw std::length_error("RFE F6 CSR exceeds index range");
-      row_ptr[row + 1] = (offset_t)total;
-    }
-
-    const std::size_t cell_bytes = sizeof(float) + sizeof(idx_t);
-    if (total > std::numeric_limits<std::size_t>::max() / cell_bytes)
+    f6_prefix_row_counts(row_ptr);
+    const offset_t total = row_ptr.back();
+    const std::size_t row_ptr_bytes = row_ptr.capacity() * sizeof(offset_t);
+    const std::size_t cell_bytes = sizeof(float) + sizeof(M::index_type);
+    if (total > (std::numeric_limits<std::size_t>::max() - row_ptr_bytes) / cell_bytes)
       throw std::length_error("RFE F6 output byte size overflow");
     const std::size_t output_bytes = total * cell_bytes;
 
     trace_memory_boundary("F6_BEFORE_OUTPUT_ALLOC", nullptr,
-                          row_ptr.capacity() * sizeof(offset_t) + output_bytes);
-    std::vector<idx_t> columns(total);
+                          row_ptr_bytes + output_bytes);
+    std::vector<M::index_type> columns(total);
     std::vector<float> values(total);
     trace_memory_boundary("F6_OUTPUT_ALLOCATED", nullptr,
-                          row_ptr.capacity() * sizeof(offset_t) +
-                              columns.capacity() * sizeof(idx_t) +
+                          row_ptr_bytes +
+                              columns.capacity() * sizeof(M::index_type) +
                               values.capacity() * sizeof(float));
     trace_memory_boundary("F6_CSR_ASSEMBLY_START", nullptr,
-                          row_ptr.capacity() * sizeof(offset_t) +
-                              columns.capacity() * sizeof(idx_t) +
+                          row_ptr_bytes +
+                              columns.capacity() * sizeof(M::index_type) +
                               values.capacity() * sizeof(float));
     #pragma omp parallel for schedule(static) num_threads(nt)
     for (int c = 0; c < nt; ++c) {
@@ -951,10 +952,9 @@ void f4_combine_reverse_emb() {
       const std::size_t r1 = std::min(n, (std::size_t)(c + 1) * chunk);
       for (std::size_t row = r0; row < r1; ++row) {
         discover(row, tid, acc, false);
-        const auto& qs = inv_of_col_[(idx_t)row];
+        const auto& queries = inv_of_col_[(idx_t)row];
         const double t0 = prof ? omp_get_wtime() : 0.0;
-        for (std::uint32_t t : qs) {
-          const int q = sorted_ee_[(std::size_t)t];
+        for (int q : queries) {
           const float wi = ee_[(std::size_t)q];
           const float vi = emb_.get((idx_t)q, (idx_t)row);
           for (const int col : sorted_emb_[(std::size_t)q]) {
@@ -963,20 +963,19 @@ void f4_combine_reverse_emb() {
           }
         }
         const double t1 = prof ? omp_get_wtime() : 0.0;
-        const std::size_t begin = row_ptr[row];
-        if (acc.size() != row_counts[row]) {
+        const offset_t begin = row_ptr[row];
+        if (acc.size() != row_ptr[row + 1] - begin) {
           support_mismatch[(std::size_t)tid] = 1;
           continue;
         }
-        for (std::size_t j = 0; j < acc.size(); ++j) {
+        for (offset_t j = 0; j < acc.size(); ++j) {
           columns[begin + j] = acc.col(j);
           values[begin + j] = acc.val(j);
         }
         if (prof) {
           p_acc[(std::size_t)tid] += t1 - t0;
-          for (std::uint32_t t : qs)
-            p_inn[(std::size_t)tid] += (long long)sorted_emb_[
-                (std::size_t)sorted_ee_[(std::size_t)t]].size();
+          for (int q : queries)
+            p_inn[(std::size_t)tid] += (long long)sorted_emb_[(std::size_t)q].size();
         }
         acc.clear();
       }
@@ -986,8 +985,8 @@ void f4_combine_reverse_emb() {
       throw std::logic_error("RFE F6 row support changed between passes");
 
     trace_memory_boundary("F6_CSR_FILLED", nullptr,
-                          row_ptr.capacity() * sizeof(offset_t) +
-                              columns.capacity() * sizeof(idx_t) +
+                          row_ptr_bytes +
+                              columns.capacity() * sizeof(M::index_type) +
                               values.capacity() * sizeof(float));
     M gram((idx_t)n_, (idx_t)n_, 0);
     gram.assign_sorted_rows(std::move(row_ptr), std::move(columns),
@@ -1028,8 +1027,8 @@ void f4_combine_reverse_emb() {
         f6prof_.m_acc = std::max(f6prof_.m_acc, p_acc[(std::size_t)i]);
       }
       auto& b = f6prof_.bounded_profile;
-      b.row_counts_bytes = row_counts.capacity() * sizeof(std::size_t);
-      b.row_ptr_bytes = (n + 1) * sizeof(offset_t);
+      b.row_counts_bytes = 0;  // The counts occupy row_ptr before the prefix sum.
+      b.row_ptr_bytes = row_ptr_bytes;
       b.output_payload_bytes = output_bytes;
       b.scratch_cols_bytes = f6prof_.row_acc_cols_capacity_bytes;
       b.scratch_vals_bytes = f6prof_.row_acc_vals_capacity_bytes;
@@ -1047,17 +1046,13 @@ void f4_combine_reverse_emb() {
     build_inc_elems_l();
   }
 
-  // Inverted index over columns: for each element i, the ascending list of
-  // sorted_ee POSITIONS t such that i in sorted_emb[sorted_ee[t]]. Built by one
-  // serial scan in t, so each list is already in the legacy's q order and F6's
-  // inner loop needs no sort. This is the F1 position-index trick again, one
-  // structure up: both replace a legacy O(n) scan with a prebuilt index.
+  // For each column i, store the query IDs q for which sorted_emb[q] contains
+  // i. Appending in sorted_ee order preserves the legacy's q order.
   void build_emb_inverted_by_sorted_ee() {
-    inv_of_col_.assign((std::size_t)n_, std::vector<std::uint32_t>());
-    for (std::size_t t = 0; t < sorted_ee_.size(); ++t) {
-      const int q = sorted_ee_[t];
+    inv_of_col_.assign((std::size_t)n_, std::vector<int>());
+    for (int q : sorted_ee_) {
       for (const int i : sorted_emb_[(std::size_t)q])
-        inv_of_col_[(idx_t)i].push_back((std::uint32_t)t);
+        inv_of_col_[(idx_t)i].push_back(q);
     }
   }
 
@@ -2337,10 +2332,9 @@ void validate_input() {
   // narrowed once to float.
   const float diag_pin_ = (float)pow(2, 30);
   // F6 state. gram_ carries the Gram AND doubles as incElems (same support by
-  // construction). inv_of_col_[i] = ascending sorted_ee positions t with
-  // i in sorted_emb[sorted_ee[t]] -- the row-independent q order F6 iterates.
+  // construction). inv_of_col_[i] holds query IDs in the same order as sorted_ee.
   M gram_;
-  std::vector<std::vector<std::uint32_t>> inv_of_col_;
+  std::vector<std::vector<int>> inv_of_col_;
   std::vector<std::vector<int>> inc_elems_l_;
 #ifdef RFE_TESTING
   bool f6_legacy_builder_for_test_ = false;
