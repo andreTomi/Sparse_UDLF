@@ -4,6 +4,11 @@
 #include "RFE.hpp"
 #include "BFSTree.hpp"
 #include "RlRecom.hpp"
+#include "RkGraph.hpp"
+#include "ReckNNGraph.hpp"
+#include "CorrelationGraph.hpp"
+#include "RlSim.hpp"
+#include "ContextRR.hpp"
 
 MethodRegister<CprrSparse> CprrSparse::signInMethod("CPRR_SPARSE");
 MethodRegister<LHRRSparse> LHRRSparse::signInMethod("LHRR_SPARSE");
@@ -11,3 +16,8 @@ MethodRegister<RDPAC> RDPAC::signInMethod("RDPAC");
 MethodRegister<RFE> RFE::signInMethod("RFE");
 MethodRegister<BFSTree> BFSTree::signInMethod("BFSTree");
 MethodRegister<RlRecom> RlRecom::signInMethod("RLRECOM");
+MethodRegister<RkGraph> RkGraph::signInMethod("RKGRAPH");
+MethodRegister<ReckNNGraph> ReckNNGraph::signInMethod("RECKNNGRAPH");
+MethodRegister<CorrelationGraph> CorrelationGraph::signInMethod("CORGRAPH");
+MethodRegister<RlSim> RlSim::signInMethod("RLSIM");
+MethodRegister<ContextRR> ContextRR::signInMethod("CONTEXTRR");

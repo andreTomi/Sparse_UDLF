@@ -20,7 +20,7 @@ class Validator {
         {"UDL_TASK", {"UDL", {"UDL", "FUSION"}, true}},
         // RFE (RFECore carrier): registered in Method.cpp as "RFE".
         // RDPAC (RDPACSparseCore carrier): registered as "RDPAC".
-        {"UDL_METHOD", {"CPRR_SPARSE", {"CPRR_SPARSE", "BFSTree", "LHRR_SPARSE", "RDPAC", "RFE", "RLRECOM"}, true}},
+        {"UDL_METHOD", {"CPRR_SPARSE", {"CPRR_SPARSE", "BFSTree", "LHRR_SPARSE", "RDPAC", "RFE", "RLRECOM", "RKGRAPH", "RECKNNGRAPH", "CORGRAPH", "RLSIM", "CONTEXTRR"}, true}},
 
         // Input settings
         {"SIZE_DATASET", {1400, {}, true}},
@@ -82,6 +82,37 @@ class Validator {
         {"PARAM_RLRECOM_K", {8, {}, false}},
         {"PARAM_RLRECOM_LAMBDA", {2.0, {}, false}},
         {"PARAM_RLRECOM_EPSILON", {0.0125, {}, false}},
+
+        {"PARAM_RKGRAPH_L", {100, {}, false}},
+        {"PARAM_RKGRAPH_K", {20, {}, false}},
+        {"PARAM_RKGRAPH_T", {1, {}, false}},
+        {"PARAM_RKGRAPH_P", {0.95, {}, false}},
+
+        // RECKNNGRAPH Parameters (legacy single-descriptor defaults)
+        {"PARAM_RECKNNGRAPH_L", {200, {}, false}},
+        {"PARAM_RECKNNGRAPH_K", {15, {}, false}},
+        {"PARAM_RECKNNGRAPH_EPSILON", {0.0125, {}, false}},
+
+        // CORGRAPH Parameters (legacy single-descriptor defaults)
+        {"PARAM_CORGRAPH_L", {200, {}, false}},
+        {"PARAM_CORGRAPH_K", {25, {}, false}},
+        {"PARAM_CORGRAPH_THRESHOLD_START", {0.35, {}, false}},
+        {"PARAM_CORGRAPH_THRESHOLD_END", {1.0, {}, false}},
+        {"PARAM_CORGRAPH_THRESHOLD_INC", {0.005, {}, false}},
+        {"PARAM_CORGRAPH_CORRELATION", {"PEARSON", {"PEARSON", "RBO"}, false}},
+
+        // RLSIM Parameters (legacy full-ranking single-descriptor defaults)
+        {"PARAM_RLSIM_TOPK", {15, {}, false}},
+        {"PARAM_RLSIM_CK", {700, {}, false}},
+        {"PARAM_RLSIM_T", {3, {}, false}},
+        {"PARAM_RLSIM_METRIC", {"INTERSECTION", {"INTERSECTION", "RBO", "KENDALL_TAU", "SPEARMAN", "GOODMAN", "JACCARD", "JACCARD_K", "KENDALL_TAU_W"}, false}},
+
+        // CONTEXTRR Parameters (legacy defaults)
+        {"PARAM_CONTEXTRR_L", {25, {}, false}},
+        {"PARAM_CONTEXTRR_K", {7, {}, false}},
+        {"PARAM_CONTEXTRR_T", {5, {}, false}},
+        {"PARAM_CONTEXTRR_NBYK", {1, {}, false}},
+        {"PARAM_CONTEXTRR_OPTIMIZATIONS", {true, {}, false}},
 
         // RFE Parameters
         {"PARAM_RFE_K", {20, {}, false}},

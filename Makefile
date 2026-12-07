@@ -67,6 +67,7 @@ OBJ_FILES_STRICT := $(patsubst $(SRC_DIR)/%.cpp, $(OBJ_DIR_STRICT)/%.o, $(SRC_FI
 
 # Build targets
 .PHONY: all debug profile vectorize clean run run-debug run-profile check-vectorization swap udlf-strict test-rdpac test-bfstree test-cprr test-lhrr test-lhrr-kd-oracle test-lhrr-production
+.PHONY: test-matrix-output
 
 # Default target - optimized builds for both versions
 all: udlf swap
@@ -270,6 +271,8 @@ test-rdpac:
 # controls the team size (the recorded parity gate compares 1 and 12 threads).
 # Run from Source/: make test-bfstree
 test-bfstree:
+	$(CC) -std=gnu++2b -O2 -ffp-contract=off -I./src tests/test_rank_metrics.cpp -o /tmp/test_rank_metrics
+	/tmp/test_rank_metrics
 	$(CC) -std=gnu++23 -fsyntax-only -fopenmp -I./src -I./src/Config/hpp -I./src/Config/models -I./src/Core/hpp -I./src/Methods/hpp -I./src/Evaluation/hpp -I./src/Utils/hpp tests/check_bfstree_tu.cpp
 	$(CC) -std=gnu++2b -O2 -ffp-contract=off -fopenmp -I./src -I./src/Config/hpp -I./src/Config/models -I./src/Core/hpp -I./src/Methods/hpp -I./src/Evaluation/hpp -I./src/Utils/hpp tests/check_bfstree_guard.cpp -o /tmp/check_bfstree_guard_strict
 	$(CC) -std=gnu++2b -O2 -ffast-math -fopenmp -I./src -I./src/Config/hpp -I./src/Config/models -I./src/Core/hpp -I./src/Methods/hpp -I./src/Evaluation/hpp -I./src/Utils/hpp tests/check_bfstree_guard.cpp -o /tmp/check_bfstree_guard_fastmath
@@ -358,6 +361,10 @@ test-rfe:
 	  grep -a -m10 -e "ERROR: AddressSanitizer" -e "runtime error:" /tmp/rfe_san1.out /tmp/rfe_san2.out /tmp/rfe_san3.out; exit 1; \
 	fi
 	@echo "=== RFE test-rfe: OK ==="
+
+test-matrix-output:
+	$(CC) -std=gnu++23 -O2 -fopenmp -DVIRTUAL_ARRAY_FULL_MEMORY $(INCFLAGS) tests/test_matrix_output.cpp -o /tmp/test_matrix_output
+	@workdir=$$(mktemp -d); for mode in DIST SIM DEFAULT; do /tmp/test_matrix_output "$$workdir" "$$mode" || exit $$?; done
 
 # CPRR integration gates: D-0005/D-0006 parity, repeatability, strict/fast-math,
 # ASan+UBSan, real quality metrics, and a MethodFactory/Method::run() smoke.
