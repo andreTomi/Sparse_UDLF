@@ -1,6 +1,8 @@
 #ifndef RECKNNGRAPH_SPARSE_HPP
 #define RECKNNGRAPH_SPARSE_HPP
 
+#include <cstring>
+
 #include "Method.hpp"
 #include "MethodFactory.hpp"
 #include "ReckNNGraphCore.hpp"
@@ -28,11 +30,14 @@ class ReckNNGraph : public Method {
     RkView view(&storage[0], storage.size());
     ReckNNGraphCore core(view, n, static_cast<int>(l),
                          config.get<int>("PARAM_RECKNNGRAPH_K"),
-                         config.get<double>("PARAM_RECKNNGRAPH_EPSILON"));
+                         config.get<double>("PARAM_RECKNNGRAPH_EPSILON"),
+                         false);
     core.run();
     const auto& result = core.result();
     // Core retains a separate result, so publish only after a complete run.
-    for (std::size_t i = 0; i < result.size(); ++i) view.set_u32(i, result[i]);
+    if (!result.empty()) {
+      std::memcpy(&storage[0], result.data(), result.size() * sizeof(std::uint32_t));
+    }
   }
 
   void postprocess() override {}
