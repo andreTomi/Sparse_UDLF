@@ -38,9 +38,7 @@ class CorrelationGraph : public Method {
         config.get<double>("PARAM_CORGRAPH_THRESHOLD_END"),
         config.get<double>("PARAM_CORGRAPH_THRESHOLD_INC"),
         config.get<std::string>("PARAM_CORGRAPH_CORRELATION"));
-    core.run();
-    const auto& result = core.result();
-    for (std::size_t i = 0; i < result.size(); ++i) view.set_u32(i, result[i]);
+    core.run_into(view);
   }
 
   void postprocess() override {}
