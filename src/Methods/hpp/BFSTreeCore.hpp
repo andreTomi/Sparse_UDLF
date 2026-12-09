@@ -15,6 +15,7 @@
 #include "Core/hpp/RankMetrics.hpp"
 #include "Core/hpp/RkView.hpp"
 #include "Core/hpp/SparseMatrix.hpp"
+#include "BFSTreeCompactCSR.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -235,284 +236,419 @@ class BFSTreeCore {
 #endif
 
   void f1() {
+    build_rank_inverse();
     build_scratch_support();
-    compute_rank_normalization(1);
+    compute_rank_normalization(1, false);
   }
 
   void f2() {
-    compute_rank_normalization(2);
+    compute_rank_normalization(2, true);
     release_rank_inverse();
   }
 
   void f3() {
-    compute_rank_correlation();
     release_scratch();
     release_rank_inverse();
+    compute_rank_correlation();
   }
 
   SparseRows scratch_snapshot() const {
-    if (scratch_.empty()) return SparseRows();
+    if (scratch_.rows() == 0) return SparseRows();
     std::vector<size_t> counts(n_);
-    for (size_t r = 0; r < n_; ++r) counts[r] = scratch_[r].cols.size();
+    for (size_t r = 0; r < n_; ++r)
+      counts[r] = scratch_.row_ptr[r + 1] - scratch_.row_ptr[r];
     const size_t total = checked_prefix(counts, "F1/F2 snapshot");
     SparseRows out = allocate_sparse(n_, counts, total);
     for (size_t r = 0; r < n_; ++r) {
       const size_t start = out.row_ptr[r];
-      std::copy(scratch_[r].cols.begin(), scratch_[r].cols.end(),
+      std::copy(scratch_.cols.begin() + scratch_.row_ptr[r],
+                scratch_.cols.begin() + scratch_.row_ptr[r + 1],
                 out.cols.begin() + start);
-      std::copy(scratch_[r].vals.begin(), scratch_[r].vals.end(),
+      std::copy(scratch_.vals.begin() + scratch_.row_ptr[r],
+                scratch_.vals.begin() + scratch_.row_ptr[r + 1],
                 out.vals.begin() + start);
     }
     return out;
   }
 
-  const std::vector<std::map<int, float>>& img_cor() const { return imgCor_; }
+  // Compat: builds a mutable map copy on demand (empty once ic_ is released).
+  const std::vector<std::map<int, float>>& img_cor() const {
+    imgCorCompat_.clear();
+    const size_t rows = ic_.rows();
+    imgCorCompat_.resize(rows);
+    for (size_t q = 0; q < rows; ++q)
+      for (size_t e = ic_.row_ptr[q]; e < ic_.row_ptr[q + 1]; ++e)
+        imgCorCompat_[q].emplace_hint(imgCorCompat_[q].end(),
+                                      (int)ic_.cols[e], ic_.vals[e]);
+    return imgCorCompat_;
+  }
 
   void f5() {
     release_scratch();
-    build_f5_inverse();
-    const size_t occurrence_bytes = occurrence_bytes_;
-    const size_t correlation_bytes =
-        checked_mul(checked_mul(n_, (size_t)topK_ + 1, "RBO map entries"),
-                    64, "RBO map storage");
-    const size_t live_base = checked_add(
-        checked_add(external_rank_bytes_,
-                    checked_mul(rk_.size(), sizeof(int), "rank copy"),
-                    "input rank storage"),
-        checked_add(correlation_bytes, occurrence_bytes, "F5 live indexes"),
-        "F5 live storage");
-    (void)live_base;
-
-    // Build compact flat CSR cache of imgCor_ so replay avoids std::map pointer chasing.
-    std::vector<size_t> ic_off(n_ + 1, 0);
-    for (size_t q = 0; q < n_; ++q) {
-      ic_off[q + 1] = ic_off[q] + imgCor_[q].size();
-    }
-    const size_t ic_nnz = ic_off[n_];
-    std::vector<uint32_t> ic_col(ic_nnz);
-    std::vector<float> ic_val(ic_nnz);
-    for (size_t q = 0; q < n_; ++q) {
-      size_t at = ic_off[q];
-      for (const auto& kv : imgCor_[q]) {
-        ic_col[at] = (uint32_t)kv.first;
-        ic_val[at] = kv.second;
-        ++at;
-      }
-    }
-
-    auto ic_get = [&](size_t q, uint32_t col) -> float {
-      const size_t beg = ic_off[q];
-      const size_t end = ic_off[q + 1];
-      if (end - beg <= 32) {
-        for (size_t idx = beg; idx < end; ++idx) {
-          if (ic_col[idx] == col) return ic_val[idx];
-        }
-        return 0.0f;
-      }
-      auto first = ic_col.begin() + beg;
-      auto last = ic_col.begin() + end;
-      auto it = std::lower_bound(first, last, col);
-      if (it != last && *it == col)
-        return ic_val[(size_t)(it - ic_col.begin())];
-      return 0.0f;
-    };
-
-    // Single parallel pass over a in [0, n_) with thread-local epoch-stamped dense accumulator.
-    std::vector<std::vector<SparseRows::size_type>> per_row_cols(n_);
-    std::vector<std::vector<float>> per_row_vals(n_);
-    const size_t l2_cap =
-        checked_mul((size_t)topK_ - 1, (size_t)topK_ - 1, "F5 replay l2");
-
+    const size_t k = static_cast<size_t>(topK_);
+    const size_t k1 = k - 1;
+    const size_t l2_cap = checked_mul(k1, k1, "F5 replay l2");
+    const size_t nk = checked_mul(n_, k, "F5 packed topK");
+    std::vector<uint32_t> rk_topK(nk);
+    std::vector<float> ic_l1(nk);
+    std::vector<float> ic_self(n_);
     {
+      const size_t workers = openmp_worker_count();
+      (void)workers;
 #ifdef _OPENMP
-      std::vector<std::exception_ptr> errors(openmp_worker_count());
-      std::atomic<bool> failed{false};
-#pragma omp parallel
-      {
-        const size_t tid = (size_t)omp_get_thread_num();
-        try {
+#pragma omp parallel for num_threads((int)workers) schedule(static) if (n_ >= 1024 && workers > 1)
 #endif
-          std::vector<float> acc_vals(n_, 0.0f);
-          std::vector<uint32_t> acc_stamp(n_, 0);
-          uint32_t epoch = 0;
-          std::vector<uint32_t> touched;
-          touched.reserve(std::min<size_t>(n_, (size_t)topK_ * (size_t)topK_ * 2));
+      for (std::ptrdiff_t qq = 0; qq < static_cast<std::ptrdiff_t>(n_); ++qq) {
+        const size_t q = static_cast<size_t>(qq);
+        const size_t qk = q * k;
+        const size_t ql = q * l_;
+        const uint32_t uq = static_cast<uint32_t>(q);
+        rk_topK[qk] = uq;
+        const float self_val = ic_.get(q, uq);
+        ic_l1[qk] = self_val;
+        ic_self[q] = self_val;
+        for (size_t p = 1; p < k; ++p) {
+          const uint32_t col = static_cast<uint32_t>(rk_[ql + p]);
+          rk_topK[qk + p] = col;
+          ic_l1[qk + p] = ic_.get(q, col);
+        }
+      }
+    }
+    ic_.clear();
+    std::vector<std::map<int, float>>().swap(imgCorCompat_);
 
-          std::vector<uint32_t> l1;
-          std::vector<uint32_t> l2;
-          std::vector<double> l2d;
-          l1.reserve((size_t)topK_);
-          l2.reserve(l2_cap);
-          l2d.reserve(l2_cap);
+    build_f5_inverse(rk_topK);
 
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 16)
-#endif
-          for (size_t a = 0; a < n_; ++a) {
-#ifdef _OPENMP
-            if (failed.load(std::memory_order_relaxed)) continue;
-#endif
-            ++epoch;
-            if (epoch == 0) {
-              std::fill(acc_stamp.begin(), acc_stamp.end(), 0);
-              epoch = 1;
-            }
-            touched.clear();
+    const size_t workers = openmp_worker_count();
+    const uint32_t* __restrict rk_k_ptr = rk_topK.data();
+    const float* __restrict ic_l1_ptr = ic_l1.data();
+    const float* __restrict ic_self_ptr = ic_self.data();
 
-            auto acc_add = [&](uint32_t col, float term) {
-              if (acc_stamp[col] != epoch) {
-                acc_stamp[col] = epoch;
-                acc_vals[col] = 0.0f;
-                touched.push_back(col);
+    auto process_row = [&](size_t a,
+                           float* __restrict acc_v,
+                           uint16_t* __restrict acc_s,
+                           uint16_t& epoch,
+                           std::vector<uint32_t>& touched,
+                           uint32_t* __restrict l2_ids_ptr,
+                           float* __restrict l2_vals_ptr,
+                           std::vector<uint32_t>& rcols,
+                           std::vector<float>& rvals) {
+      ++epoch;
+      if (epoch == 0) {
+        std::fill(acc_s, acc_s + n_, uint16_t{0});
+        epoch = 1;
+      }
+      const uint16_t ep = epoch;
+      touched.clear();
+      const uint32_t ua = static_cast<uint32_t>(a);
+
+      const uint32_t* one = inv_l1_.row_begin(a);
+      const size_t one_n = inv_l1_.row_ptr[a + 1] - inv_l1_.row_ptr[a];
+      const uint32_t* two = inv_l2_.row_begin(a);
+      const size_t two_n = inv_l2_.row_ptr[a + 1] - inv_l2_.row_ptr[a];
+      size_t i1 = 0, i2 = 0;
+      while (i1 < one_n || i2 < two_n) {
+        const uint32_t q = i1 == one_n ? two[i2]
+                           : i2 == two_n ? one[i1]
+                           : std::min(one[i1], two[i2]);
+        size_t e1 = i1;
+        while (e1 < one_n && one[e1] == q) ++e1;
+        size_t e2 = i2;
+        while (e2 < two_n && two[e2] == q) ++e2;
+
+        const size_t qk = static_cast<size_t>(q) * k;
+        const uint32_t* __restrict l1_q = rk_k_ptr + qk;
+        const float* __restrict ic_q = ic_l1_ptr + qk;
+
+        size_t l2_len = 0;
+        for (size_t i = 1; i < k; ++i) {
+          const uint32_t img_i = l1_q[i];
+          const float ircor = ic_q[i];
+          const size_t ik = static_cast<size_t>(img_i) * k;
+          const uint32_t* __restrict l1_i = rk_k_ptr + ik;
+          const float* __restrict ic_i = ic_l1_ptr + ik;
+          for (size_t j = 1; j < k; ++j) {
+            l2_ids_ptr[l2_len] = l1_i[j];
+            l2_vals_ptr[l2_len] = ircor * ic_i[j];
+            ++l2_len;
+          }
+        }
+
+        float ic_qa = 0.0f;
+        if (i1 < e1) {
+          if (q == ua) {
+            ic_qa = ic_self_ptr[q];
+          } else {
+            for (size_t pos = 1; pos < k; ++pos) {
+              if (l1_q[pos] == ua) {
+                ic_qa = ic_q[pos];
+                break;
               }
-              acc_vals[col] += term;
-            };
-
-            const auto& one = inv_l1_[a];
-            const auto& two = inv_l2_[a];
-            size_t i1 = 0, i2 = 0;
-            while (i1 < one.size() || i2 < two.size()) {
-              const uint32_t q = i1 == one.size() ? two[i2].q
-                                 : i2 == two.size() ? one[i1].q
-                                 : std::min(one[i1].q, two[i2].q);
-              size_t e1 = i1;
-              while (e1 < one.size() && one[e1].q == q) ++e1;
-              size_t e2 = i2;
-              while (e2 < two.size() && two[e2].q == q) ++e2;
-
-              collect_l1(q, rk_, l_, topK_, l1);
-              l2.clear();
-              l2d.clear();
-              for (int i = 1; i < topK_; ++i) {
-                const uint32_t img_i = l1[(size_t)i];
-                const float ircor = ic_get(q, img_i);
-                for (int j = 1; j < topK_; ++j) {
-                  const uint32_t img_j =
-                      (uint32_t)rk_[(size_t)img_i * l_ + (size_t)j];
-                  l2.push_back(img_j);
-                  const float jcor = ircor * ic_get(img_i, img_j);
-                  l2d.push_back((double)jcor);
-                }
-              }
-
-              const float ic_qa =
-                  (i1 < e1) ? ic_get(q, (uint32_t)a) : 0.0f;
-
-              auto block1 = [&] {
-                for (size_t x = i1; x < e1; ++x)
-                  for (uint32_t b : l1)
-                    acc_add(b, ic_qa * ic_get(q, b));
-              };
-              auto block2 = [&] {
-                if (i2 >= e2) return;
-                size_t occurrence_pos = 0;
-                for (int i = 1; i < topK_; ++i) {
-                  for (int j = 1; j < topK_; ++j, ++occurrence_pos) {
-                    if (l2[occurrence_pos] != a) continue;
-                    for (size_t jpos = 0; jpos < l2.size(); ++jpos) {
-                      const float term =
-                          (float)(l2d[occurrence_pos] * l2d[jpos]);
-                      acc_add(l2[jpos], term);
-                    }
-                  }
-                }
-              };
-              auto block3 = [&] {
-                for (size_t x = i1; x < e1; ++x) {
-                  for (size_t j = 0; j < l2.size(); ++j) {
-                    const float term = (float)((double)ic_qa * l2d[j]);
-                    acc_add(l2[j], term);
-                  }
-                }
-              };
-
-#ifdef BFSTREE_TEST_MUTATIONS
-              if (test_mutation_ == 2) {
-                block2();
-                block1();
-                block3();
-              } else {
-#endif
-                block1();
-                block2();
-                block3();
-#ifdef BFSTREE_TEST_MUTATIONS
-              }
-#endif
-              i1 = e1;
-              i2 = e2;
-            }
-
-            std::sort(touched.begin(), touched.end());
-            auto& rcols = per_row_cols[a];
-            auto& rvals = per_row_vals[a];
-            rcols.reserve(touched.size());
-            rvals.reserve(touched.size());
-            for (uint32_t col : touched) {
-              const float v = acc_vals[col];
-#ifdef BFSTREE_TEST_MUTATIONS
-              if (test_mutation_ == 3 && v == 0.0f) continue;
-#endif
-              rcols.push_back((SparseRows::size_type)col);
-              rvals.push_back(v);
             }
           }
-#ifdef _OPENMP
-        } catch (...) {
-          errors[tid] = std::current_exception();
-          failed.store(true, std::memory_order_relaxed);
         }
+
+        bool l2_stamped = false;
+
+        auto block1 = [&] {
+          for (size_t x = i1; x < e1; ++x) {
+            for (size_t p = 0; p < k; ++p) {
+              const uint32_t col = l1_q[p];
+              const float term = ic_qa * ic_q[p];
+              if (acc_s[col] != ep) {
+                acc_s[col] = ep;
+                acc_v[col] = 0.0f;
+                touched.push_back(col);
+              }
+              acc_v[col] += term;
+            }
+          }
+        };
+        auto block2 = [&] {
+          if (i2 >= e2) return;
+          for (size_t occurrence_pos = 0; occurrence_pos < l2_len; ++occurrence_pos) {
+            if (l2_ids_ptr[occurrence_pos] != ua) continue;
+            const double val_occ = static_cast<double>(l2_vals_ptr[occurrence_pos]);
+            if (!l2_stamped) {
+              for (size_t jpos = 0; jpos < l2_len; ++jpos) {
+                const uint32_t col = l2_ids_ptr[jpos];
+                const float term =
+                    static_cast<float>(val_occ * static_cast<double>(l2_vals_ptr[jpos]));
+                if (acc_s[col] != ep) {
+                  acc_s[col] = ep;
+                  acc_v[col] = 0.0f;
+                  touched.push_back(col);
+                }
+                acc_v[col] += term;
+              }
+              l2_stamped = true;
+            } else {
+              for (size_t jpos = 0; jpos < l2_len; ++jpos) {
+                acc_v[l2_ids_ptr[jpos]] +=
+                    static_cast<float>(val_occ * static_cast<double>(l2_vals_ptr[jpos]));
+              }
+            }
+          }
+        };
+        auto block3 = [&] {
+          if (i1 >= e1) return;
+          const double d_ic_qa = static_cast<double>(ic_qa);
+          for (size_t x = i1; x < e1; ++x) {
+            if (!l2_stamped) {
+              for (size_t jpos = 0; jpos < l2_len; ++jpos) {
+                const uint32_t col = l2_ids_ptr[jpos];
+                const float term =
+                    static_cast<float>(d_ic_qa * static_cast<double>(l2_vals_ptr[jpos]));
+                if (acc_s[col] != ep) {
+                  acc_s[col] = ep;
+                  acc_v[col] = 0.0f;
+                  touched.push_back(col);
+                }
+                acc_v[col] += term;
+              }
+              l2_stamped = true;
+            } else {
+              for (size_t jpos = 0; jpos < l2_len; ++jpos) {
+                acc_v[l2_ids_ptr[jpos]] +=
+                    static_cast<float>(d_ic_qa * static_cast<double>(l2_vals_ptr[jpos]));
+              }
+            }
+          }
+        };
+
+#ifdef BFSTREE_TEST_MUTATIONS
+        if (test_mutation_ == 2) {
+          block2();
+          block1();
+          block3();
+        } else {
+#endif
+          block1();
+          block2();
+          block3();
+#ifdef BFSTREE_TEST_MUTATIONS
+        }
+#endif
+        i1 = e1;
+        i2 = e2;
       }
-      for (const std::exception_ptr& error : errors)
-        if (error) std::rethrow_exception(error);
+
+      std::sort(touched.begin(), touched.end());
+      rcols.reserve(touched.size());
+      rvals.reserve(touched.size());
+      for (uint32_t col : touched) {
+        const float v = acc_v[col];
+#ifdef BFSTREE_TEST_MUTATIONS
+        if (test_mutation_ == 3 && v == 0.0f) continue;
 #endif
-    }
+        rcols.push_back(col);
+        rvals.push_back(v);
+      }
+    };
 
-    std::vector<size_t> counts(n_, 0);
-    for (size_t a = 0; a < n_; ++a) counts[a] = per_row_cols[a].size();
-    const size_t total = checked_prefix(counts, "raw W");
-    const size_t output_bytes = sparse_storage_bytes(n_, total);
-    w_ = allocate_sparse(n_, counts, total);
-    w_touched_ = total;
-    w_storage_bytes_ = output_bytes;
-
+    const size_t num_slabs =
+        n_ >= 524288 ? 64 : (n_ >= 131072 ? 32 : (n_ >= 65536 ? 16 : 1));
+    w_.clear();
+    w_.init(n_, num_slabs);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (size_t a = 0; a < n_; ++a) {
-      const size_t start = w_.row_ptr[a];
-      std::copy(per_row_cols[a].begin(), per_row_cols[a].end(),
-                w_.cols.begin() + start);
-      std::copy(per_row_vals[a].begin(), per_row_vals[a].end(),
-                w_.vals.begin() + start);
-    }
-
+    std::exception_ptr first_err = nullptr;
+    std::atomic<bool> failed{false};
+    std::vector<std::vector<uint32_t>> per_row_cols;
+    std::vector<std::vector<float>> per_row_vals;
+#pragma omp parallel num_threads((int)workers)
     {
-      decltype(per_row_cols)().swap(per_row_cols);
-      decltype(per_row_vals)().swap(per_row_vals);
-      std::vector<size_t>().swap(ic_off);
-      std::vector<uint32_t>().swap(ic_col);
-      std::vector<float>().swap(ic_val);
-    }
+      std::vector<float> acc_vals;
+      std::vector<uint16_t> acc_stamp;
+      std::vector<uint32_t> touched;
+      std::vector<uint32_t> l2_ids;
+      std::vector<float> l2_vals;
+      try {
+        acc_vals.assign(n_, 0.0f);
+        acc_stamp.assign(n_, 0);
+        touched.reserve(std::min<size_t>(n_, k * k * 2));
+        l2_ids.resize(l2_cap);
+        l2_vals.resize(l2_cap);
+      } catch (...) {
+#pragma omp critical
+        if (!first_err) first_err = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+#pragma omp barrier
+      uint16_t epoch = 0;
+      float* __restrict acc_v = acc_vals.data();
+      uint16_t* __restrict acc_s = acc_stamp.data();
+      uint32_t* __restrict l2_ids_ptr = l2_ids.data();
+      float* __restrict l2_vals_ptr = l2_vals.data();
 
-    nnz_w_ = 0;
-    for (float value : w_.vals)
-      if (value != 0.0f) ++nnz_w_;
+      for (size_t s = 0; s < num_slabs; ++s) {
+        if (failed.load(std::memory_order_relaxed)) break;
+        const size_t rs = w_.slab_row_start(s);
+        const size_t re = w_.slab_row_end(s);
+        const size_t nr = re - rs;
+#pragma omp single
+        {
+          try {
+            per_row_cols.assign(nr, {});
+            per_row_vals.assign(nr, {});
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+        if (failed.load(std::memory_order_relaxed)) break;
+
+#pragma omp for schedule(dynamic, 16)
+        for (std::ptrdiff_t ai = 0; ai < (std::ptrdiff_t)nr; ++ai) {
+          if (failed.load(std::memory_order_relaxed)) continue;
+          try {
+            process_row(rs + (size_t)ai, acc_v, acc_s, epoch, touched,
+                        l2_ids_ptr, l2_vals_ptr, per_row_cols[(size_t)ai],
+                        per_row_vals[(size_t)ai]);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+        if (failed.load(std::memory_order_relaxed)) {
+#pragma omp single
+          {
+            std::vector<std::vector<uint32_t>>().swap(per_row_cols);
+            std::vector<std::vector<float>>().swap(per_row_vals);
+          }
+          break;
+        }
+        w_.commit_slab_in_parallel(s, per_row_cols, per_row_vals, first_err, failed);
+        if (failed.load(std::memory_order_relaxed)) break;
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+#else
+    (void)workers;
+    std::vector<float> acc_vals(n_, 0.0f);
+    std::vector<uint16_t> acc_stamp(n_, 0);
+    uint16_t epoch = 0;
+    std::vector<uint32_t> touched;
+    touched.reserve(std::min<size_t>(n_, k * k * 2));
+    std::vector<uint32_t> l2_ids(l2_cap);
+    std::vector<float> l2_vals(l2_cap);
+    for (size_t s = 0; s < num_slabs; ++s) {
+      const size_t rs = w_.slab_row_start(s);
+      const size_t re = w_.slab_row_end(s);
+      const size_t nr = re - rs;
+      std::vector<std::vector<uint32_t>> per_row_cols(nr);
+      std::vector<std::vector<float>> per_row_vals(nr);
+      for (size_t ai = 0; ai < nr; ++ai)
+        process_row(rs + ai, acc_vals.data(), acc_stamp.data(), epoch, touched,
+                    l2_ids.data(), l2_vals.data(), per_row_cols[ai],
+                    per_row_vals[ai]);
+      w_.commit_slab(s, per_row_cols, per_row_vals);
+    }
+#endif
+
+    std::vector<uint32_t>().swap(rk_topK);
+    std::vector<float>().swap(ic_l1);
+    std::vector<float>().swap(ic_self);
     release_f5_inverse();
-    imgCor_.clear();
-    imgCor_.shrink_to_fit();
+    w_touched_ = w_.nnz();
+    w_storage_bytes_ = w_.storage_bytes();
+    nnz_w_ = w_.count_nonzero_values();
   }
 
   void f6() {
+    if (w_.rows() != n_) throw std::runtime_error("f6: w_ row count != n_");
     colsum_.assign(n_, 1.0);
-    for (size_t a = 0; a < n_; ++a)
-      w_.for_each_in_row((SparseRows::size_type)a,
-                         [&](SparseRows::size_type c, float v) {
-                           colsum_[c] += (double)v;
-                         });
+    const size_t threads = std::min(openmp_worker_count(), n_);
+    const size_t ns = w_.num_slabs();
+#ifdef _OPENMP
+    if (threads > 1 && w_.nnz() >= 100000) {
+#pragma omp parallel num_threads((int)threads)
+      {
+        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+        const size_t c_lo = (n_ / threads) * tid + ((n_ % threads) * tid) / threads;
+        const size_t c_hi =
+            (n_ / threads) * (tid + 1) + ((n_ % threads) * (tid + 1)) / threads;
+        if (c_lo < c_hi) {
+          const uint32_t u_lo = static_cast<uint32_t>(c_lo);
+          const uint32_t u_hi = static_cast<uint32_t>(c_hi);
+          double* __restrict cs = colsum_.data();
+          for (size_t s = 0; s < ns; ++s) {
+            const auto& sl = w_.slab(s);
+            const size_t nr = sl.row_end - sl.row_start;
+            const size_t* __restrict rp = sl.row_ptr.data();
+            const uint32_t* __restrict cols = sl.cols.data();
+            const float* __restrict vals = sl.vals.data();
+            for (size_t r = 0; r < nr; ++r) {
+              const size_t rb = rp[r];
+              const size_t re = rp[r + 1];
+              const uint32_t* it = std::lower_bound(cols + rb, cols + re, u_lo);
+              for (size_t e = static_cast<size_t>(it - cols); e < re && cols[e] < u_hi; ++e) {
+                cs[cols[e]] += static_cast<double>(vals[e]);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+#else
+    (void)threads;
+#endif
+    double* __restrict cs = colsum_.data();
+    for (size_t s = 0; s < ns; ++s) {
+      const auto& sl = w_.slab(s);
+      const size_t nnz_s = sl.cols.size();
+      const uint32_t* __restrict cols = sl.cols.data();
+      const float* __restrict vals = sl.vals.data();
+      for (size_t e = 0; e < nnz_s; ++e) {
+        cs[cols[e]] += static_cast<double>(vals[e]);
+      }
+    }
   }
 
   void f7() {
+    if (w_.rows() != n_) throw std::runtime_error("f7: w_ row count != n_");
     const size_t nl = rank_elements(n_, l_);
     const size_t out_bytes = sparse_storage_bytes(n_, nl);
     size_t peak_bytes = checked_add(
@@ -544,10 +680,11 @@ class BFSTreeCore {
             parallel_error_storage_bytes(), "F7 parallel error storage"),
         "F7 peak");
     require_budget(peak_bytes);
-    std::vector<size_t> counts(n_, l_);
-    rc_ = allocate_sparse(n_, counts, nl);
+
 #ifdef BFSTREE_TEST_MUTATIONS
     if (test_mutation_ == 4 || test_mutation_ == 6) {
+      std::vector<size_t> counts(n_, l_);
+      rc_ = allocate_sparse(n_, counts, nl);
       for_each_row([&](size_t i) {
         std::vector<std::pair<SparseRows::size_type, float>> row;
         row.reserve(l_);
@@ -602,109 +739,97 @@ class BFSTreeCore {
         }
         rc_ = std::move(filtered);
       }
-    } else
+      w_.clear();
+      wCompat_ = SparseRows();
+      std::vector<double>().swap(colsum_);
+      rc_storage_bytes_ = csr_bytes(rc_);
+      return;
+    }
 #endif
-    {
-      const size_t nnz_w = w_.nnz();
-      std::vector<size_t> wt_colptr_(n_ + 1, 0);
-      for (size_t e = 0; e < nnz_w; ++e) {
-        ++wt_colptr_[static_cast<size_t>(w_.cols[e]) + 1];
-      }
-      for (size_t c = 0; c < n_; ++c) {
-        wt_colptr_[c + 1] += wt_colptr_[c];
-      }
 
-      std::vector<uint32_t> wt_row_(nnz_w);
-      std::vector<float> wt_val_(nnz_w);
-      std::vector<size_t> wt_cursor = wt_colptr_;
-      bool wt_all_safe = true;
-      for (size_t j = 0; j < n_; ++j) {
-        const auto row_begin = w_.row_ptr[j];
-        const auto row_end = w_.row_ptr[j + 1];
-        for (auto e = row_begin; e < row_end; ++e) {
-          const uint32_t c = w_.cols[e];
-          const size_t dst = wt_cursor[c]++;
-          const float val = static_cast<float>(
-              static_cast<double>(w_.vals[e]) / colsum_[c]);
-          if (!std::isfinite(val) || std::signbit(val)) {
-            wt_all_safe = false;
-          }
-          wt_row_[dst] = static_cast<uint32_t>(j);
-          wt_val_[dst] = val;
+    // Normalize W in place: same float((double)v / colsum) values as before.
+    const bool stored_safe = w_.normalize_in_place(colsum_);
+    bool colsum_safe = (colsum_.size() == n_);
+    if (colsum_safe) {
+      for (size_t c = 0; c < n_; ++c) {
+        if (!(colsum_[c] > 0.0 && std::isfinite(colsum_[c]))) {
+          colsum_safe = false;
+          break;
         }
       }
-      std::vector<size_t>().swap(wt_cursor);
+    }
+    const bool w_all_safe = stored_safe && colsum_safe;
 
-      auto process_row = [&](size_t i,
-                             std::vector<int32_t>& pos_in_i,
-                             std::vector<float>& vi,
-                             std::vector<float>& row_acc,
-                             std::vector<std::pair<uint32_t, float>>& pairs) {
+    if (!w_all_safe) {
+      std::vector<size_t> counts(n_, l_);
+      rc_ = allocate_sparse(n_, counts, nl);
+      auto norm_get = [&](size_t row, uint32_t c) -> float {
+        const bfstree_detail::ChunkedSparseRows::RowView rv = w_.row_view(row);
+        const uint32_t* it = std::lower_bound(rv.cols, rv.cols + rv.len, c);
+        if (it != rv.cols + rv.len && *it == c) return rv.vals[it - rv.cols];
+        return static_cast<float>(static_cast<double>(0.0f) / colsum_[c]);
+      };
+#ifdef _OPENMP
+      std::exception_ptr first_err = nullptr;
+      std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+      {
+        std::vector<float> vi(l_);
+        std::vector<std::pair<uint32_t, float>> pairs(l_);
+#pragma omp for schedule(static)
+        for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+          if (failed.load(std::memory_order_relaxed)) continue;
+          try {
+            const size_t i = static_cast<size_t>(ii);
+            const size_t rank_start = i * l_;
+            for (size_t p = 0; p < l_; ++p) {
+              const uint32_t c = static_cast<uint32_t>(rk_[rank_start + p]);
+              vi[p] = norm_get(i, c);
+            }
+            for (size_t posJ = 0; posJ < l_; ++posJ) {
+              const size_t j = static_cast<size_t>(rk_[rank_start + posJ]);
+              float acc = 0.0f;
+              for (size_t posM = 0; posM < l_; ++posM) {
+                const uint32_t c = static_cast<uint32_t>(rk_[rank_start + posM]);
+                const float wj = norm_get(j, c);
+                acc += vi[posM] * wj;
+              }
+              pairs[posJ] = {static_cast<uint32_t>(j), acc};
+            }
+            std::sort(pairs.begin(), pairs.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            size_t at = rc_.row_ptr[i];
+            for (size_t p = 0; p < l_; ++p) {
+              rc_.cols[at] = pairs[p].first;
+              rc_.vals[at] = pairs[p].second;
+              ++at;
+            }
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+      if (first_err) std::rethrow_exception(first_err);
+#else
+      std::vector<float> vi(l_);
+      std::vector<std::pair<uint32_t, float>> pairs(l_);
+      for (size_t i = 0; i < n_; ++i) {
         const size_t rank_start = i * l_;
         for (size_t p = 0; p < l_; ++p) {
-          pos_in_i[rk_[rank_start + p]] = static_cast<int32_t>(p);
-          vi[p] = 0.0f;
-          row_acc[p] = 0.0f;
+          const uint32_t c = static_cast<uint32_t>(rk_[rank_start + p]);
+          vi[p] = norm_get(i, c);
         }
-        const auto w_row_begin = w_.row_ptr[i];
-        const auto w_row_end = w_.row_ptr[i + 1];
-        for (auto e = w_row_begin; e < w_row_end; ++e) {
-          const uint32_t c = w_.cols[e];
-          const int32_t p = pos_in_i[c];
-          if (p >= 0) {
-            vi[p] = static_cast<float>(
-                static_cast<double>(w_.vals[e]) / colsum_[c]);
+        for (size_t posJ = 0; posJ < l_; ++posJ) {
+          const size_t j = static_cast<size_t>(rk_[rank_start + posJ]);
+          float acc = 0.0f;
+          for (size_t posM = 0; posM < l_; ++posM) {
+            const uint32_t c = static_cast<uint32_t>(rk_[rank_start + posM]);
+            const float wj = norm_get(j, c);
+            acc += vi[posM] * wj;
           }
-        }
-        bool fast_ok = wt_all_safe;
-        if (fast_ok) {
-          for (size_t p = 0; p < l_; ++p) {
-            const float v = vi[p];
-            if (!std::isfinite(v) || std::signbit(v)) {
-              fast_ok = false;
-              break;
-            }
-          }
-        }
-        if (fast_ok) {
-          for (size_t p = 0; p < l_; ++p) {
-            const float vp = vi[p];
-            if (vp == 0.0f) continue;
-            const uint32_t c = static_cast<uint32_t>(rk_[rank_start + p]);
-            const size_t col_begin = wt_colptr_[c];
-            const size_t col_end = wt_colptr_[c + 1];
-            for (size_t e = col_begin; e < col_end; ++e) {
-              const int32_t pj = pos_in_i[wt_row_[e]];
-              if (pj >= 0) {
-                row_acc[pj] += vp * wt_val_[e];
-              }
-            }
-          }
-          for (size_t p = 0; p < l_; ++p) {
-            pairs[p] = {static_cast<uint32_t>(rk_[rank_start + p]), row_acc[p]};
-          }
-        } else {
-          for (size_t p = 0; p < l_; ++p) {
-            const SparseRows::size_type c =
-                static_cast<SparseRows::size_type>(rk_[rank_start + p]);
-            vi[p] = static_cast<float>(
-                static_cast<double>(
-                    w_.get(static_cast<SparseRows::size_type>(i), c)) /
-                colsum_[c]);
-          }
-          for (size_t posJ = 0; posJ < l_; ++posJ) {
-            const SparseRows::size_type j =
-                static_cast<SparseRows::size_type>(rk_[rank_start + posJ]);
-            float acc = 0.0f;
-            for (size_t posM = 0; posM < l_; ++posM) {
-              const SparseRows::size_type c =
-                  static_cast<SparseRows::size_type>(rk_[rank_start + posM]);
-              const float wj = static_cast<float>(
-                  static_cast<double>(w_.get(j, c)) / colsum_[c]);
-              acc += vi[posM] * wj;
-            }
-            pairs[posJ] = {j, acc};
-          }
+          pairs[posJ] = {static_cast<uint32_t>(j), acc};
         }
         std::sort(pairs.begin(), pairs.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -714,47 +839,685 @@ class BFSTreeCore {
           rc_.vals[at] = pairs[p].second;
           ++at;
         }
-        for (size_t p = 0; p < l_; ++p) {
-          pos_in_i[rk_[rank_start + p]] = -1;
-        }
-      };
+      }
+#endif
+      w_.clear();
+      wCompat_ = SparseRows();
+      std::vector<double>().swap(colsum_);
+      rc_storage_bytes_ = csr_bytes(rc_);
+      return;
+    }
 
-#ifdef _OPENMP
-      std::vector<std::exception_ptr> errors(openmp_worker_count());
-      std::atomic<bool> failed{false};
-#pragma omp parallel if (n_ > 1)
-      {
-        std::vector<int32_t> pos_in_i(n_, -1);
-        std::vector<float> vi(l_);
-        std::vector<float> row_acc(l_);
-        std::vector<std::pair<uint32_t, float>> pairs(l_);
-#pragma omp for schedule(static)
-        for (size_t i = 0; i < n_; ++i) {
-          if (failed.load(std::memory_order_relaxed)) continue;
-          try {
-            process_row(i, pos_in_i, vi, row_acc, pairs);
-          } catch (...) {
-            errors[(size_t)omp_get_thread_num()] = std::current_exception();
-            failed.store(true, std::memory_order_relaxed);
+    // Fast path: w_all_safe == true. Free colsum_ and wCompat_ immediately.
+    std::vector<double>().swap(colsum_);
+    wCompat_ = SparseRows();
+
+    const size_t M = w_.num_slabs();
+    const size_t total_nnz = w_.nnz();
+    size_t S = 1;
+    if (M > 1) {
+      if (n_ >= 524288) {
+        S = M;
+      } else {
+        const size_t target = std::max<size_t>(8, (n_ + 65534) / 65535);
+        S = M;
+        for (size_t d = 1; d <= M; ++d) {
+          if (M % d == 0 && d >= target) {
+            S = d;
+            break;
           }
         }
       }
-      for (const std::exception_ptr& error : errors)
-        if (error) std::rethrow_exception(error);
+    } else if (total_nnz >= 250000) {
+      const size_t avg_deg =
+          std::max<size_t>(1, total_nnz / std::max<size_t>(1, n_));
+      for (size_t cand : {size_t(1), size_t(2), size_t(4), size_t(8), size_t(16)}) {
+        if (cand > 1 && avg_deg / cand < 32) break;
+        S = cand;
+        if ((6 * total_nnz) / cand <= (32ULL << 20) &&
+            (n_ + cand - 1) / cand <= 8192) {
+          break;
+        }
+      }
+    }
+
+    std::vector<size_t> j_start(S), j_end(S);
+    const size_t g = (M > 1) ? (M / S) : 1;
+    for (size_t s = 0; s < S; ++s) {
+      if (M > 1) {
+        j_start[s] = w_.slab_row_start(s * g);
+        j_end[s] = w_.slab_row_end((s + 1) * g - 1);
+      } else {
+        j_start[s] = (n_ / S) * s + ((n_ % S) * s) / S;
+        j_end[s] = (n_ / S) * (s + 1) + ((n_ % S) * (s + 1)) / S;
+      }
+    }
+
+    auto build_wt_slab = [&](size_t s,
+                             size_t j0,
+                             size_t j1,
+                             size_t t_build,
+                             std::vector<uint32_t>& counts,
+                             std::vector<size_t>& wt_colptr,
+                             std::vector<uint16_t>& wt_row16,
+                             std::vector<uint32_t>& wt_row32,
+                             std::vector<float>& wt_val,
+                             bool use_row16) {
+      const size_t nr_s = j1 - j0;
+      auto row_view_in_slab = [&](size_t j) -> bfstree_detail::ChunkedSparseRows::RowView {
+        if (M == 1) {
+          const auto& sl = w_.slab(0);
+          const size_t b = sl.row_ptr[j];
+          return {sl.cols.data() + b, sl.vals.data() + b, sl.row_ptr[j + 1] - b};
+        }
+        return w_.row_view(j);
+      };
+
+#ifdef _OPENMP
+      if (t_build > 1 && nr_s > 0) {
+        std::fill(counts.begin(), counts.end(), uint32_t{0});
+        std::vector<size_t> j_splits(t_build + 1);
+        for (size_t t = 0; t <= t_build; ++t)
+          j_splits[t] = j0 + (nr_s / t_build) * t + ((nr_s % t_build) * t) / t_build;
+
+#pragma omp parallel num_threads((int)t_build)
+        {
+          const size_t tid = static_cast<size_t>(omp_get_thread_num());
+          uint32_t* __restrict lc = counts.data() + tid * n_;
+          const size_t jb = j_splits[tid];
+          const size_t je = j_splits[tid + 1];
+          for (size_t j = jb; j < je; ++j) {
+            const auto rv = row_view_in_slab(j);
+            for (size_t e = 0; e < rv.len; ++e) {
+              if (rv.vals[e] != 0.0f) ++lc[rv.cols[e]];
+            }
+          }
+        }
+
+        std::vector<size_t> write_off(t_build * n_);
+        size_t prefix = 0;
+        for (size_t c = 0; c < n_; ++c) {
+          wt_colptr[c] = prefix;
+          for (size_t t = 0; t < t_build; ++t) {
+            write_off[t * n_ + c] = prefix;
+            prefix += counts[t * n_ + c];
+          }
+        }
+        wt_colptr[n_] = prefix;
+        if (use_row16)
+          wt_row16.resize(prefix);
+        else
+          wt_row32.resize(prefix);
+        wt_val.resize(prefix);
+
+#pragma omp parallel num_threads((int)t_build)
+        {
+          const size_t tid = static_cast<size_t>(omp_get_thread_num());
+          size_t* __restrict wo = write_off.data() + tid * n_;
+          const size_t jb = j_splits[tid];
+          const size_t je = j_splits[tid + 1];
+          for (size_t j = jb; j < je; ++j) {
+            const auto rv = row_view_in_slab(j);
+            const size_t local_j = j - j0;
+            if (use_row16) {
+              const uint16_t lj16 = static_cast<uint16_t>(local_j);
+              for (size_t e = 0; e < rv.len; ++e) {
+                const float v = rv.vals[e];
+                if (v != 0.0f) {
+                  const size_t dst = wo[rv.cols[e]]++;
+                  wt_row16[dst] = lj16;
+                  wt_val[dst] = v;
+                }
+              }
+            } else {
+              const uint32_t lj32 = static_cast<uint32_t>(local_j);
+              for (size_t e = 0; e < rv.len; ++e) {
+                const float v = rv.vals[e];
+                if (v != 0.0f) {
+                  const size_t dst = wo[rv.cols[e]]++;
+                  wt_row32[dst] = lj32;
+                  wt_val[dst] = v;
+                }
+              }
+            }
+          }
+        }
+        (void)s;
+        return;
+      }
 #else
-      {
-        std::vector<int32_t> pos_in_i(n_, -1);
+      (void)nr_s;
+      (void)t_build;
+      (void)counts;
+#endif
+      (void)s;
+      wt_colptr.assign(n_ + 1, 0);
+      for (size_t j = j0; j < j1; ++j) {
+        const auto rv = row_view_in_slab(j);
+        for (size_t e = 0; e < rv.len; ++e) {
+          if (rv.vals[e] != 0.0f) ++wt_colptr[rv.cols[e] + 1];
+        }
+      }
+      for (size_t c = 0; c < n_; ++c) wt_colptr[c + 1] += wt_colptr[c];
+      const size_t total_wt = wt_colptr[n_];
+      if (use_row16)
+        wt_row16.resize(total_wt);
+      else
+        wt_row32.resize(total_wt);
+      wt_val.resize(total_wt);
+      std::vector<size_t> wo(wt_colptr.begin(), wt_colptr.begin() + n_);
+      for (size_t j = j0; j < j1; ++j) {
+        const auto rv = row_view_in_slab(j);
+        const size_t local_j = j - j0;
+        if (use_row16) {
+          const uint16_t lj16 = static_cast<uint16_t>(local_j);
+          for (size_t e = 0; e < rv.len; ++e) {
+            const float v = rv.vals[e];
+            if (v != 0.0f) {
+              const size_t dst = wo[rv.cols[e]]++;
+              wt_row16[dst] = lj16;
+              wt_val[dst] = v;
+            }
+          }
+        } else {
+          const uint32_t lj32 = static_cast<uint32_t>(local_j);
+          for (size_t e = 0; e < rv.len; ++e) {
+            const float v = rv.vals[e];
+            if (v != 0.0f) {
+              const size_t dst = wo[rv.cols[e]]++;
+              wt_row32[dst] = lj32;
+              wt_val[dst] = v;
+            }
+          }
+        }
+      }
+    };
+
+    const bool use_pos16 = (l_ <= 32767);
+
+    if (S == 1) {
+      const bool use_row16 = (n_ <= 65535);
+      const size_t t_build =
+          (workers > 1 && total_nnz >= 100000) ? std::min(workers, size_t(32)) : 1;
+      std::vector<uint32_t> counts(t_build > 1 ? t_build * n_ : 0, 0);
+      std::vector<size_t> wt_colptr(n_ + 1, 0);
+      std::vector<uint16_t> wt_row16;
+      std::vector<uint32_t> wt_row32;
+      std::vector<float> wt_val;
+      build_wt_slab(0, 0, n_, t_build, counts, wt_colptr, wt_row16, wt_row32, wt_val,
+                    use_row16);
+      std::vector<uint32_t>().swap(counts);
+
+      std::vector<size_t> rc_counts(n_, l_);
+      rc_ = allocate_sparse(n_, rc_counts, nl);
+      std::vector<size_t>().swap(rc_counts);
+
+      auto run_s1 = [&]<typename PosT, typename RowT>(const RowT* __restrict wt_row_ptr) {
+        const size_t* __restrict wt_cp = wt_colptr.data();
+        const float* __restrict wt_vp = wt_val.data();
+        auto process_s1_row = [&](size_t i,
+                                  std::vector<PosT>& pos_in_i,
+                                  std::vector<float>& vi,
+                                  std::vector<float>& row_acc,
+                                  std::vector<std::pair<uint32_t, float>>& pairs) {
+          PosT* __restrict pos_ptr = pos_in_i.data();
+          float* __restrict vi_ptr = vi.data();
+          float* __restrict acc_ptr = row_acc.data();
+          const size_t rank_start = i * l_;
+          for (size_t p = 0; p < l_; ++p) {
+            pos_ptr[rk_[rank_start + p]] = static_cast<PosT>(p);
+            vi_ptr[p] = 0.0f;
+            acc_ptr[p] = 0.0f;
+          }
+          const auto rv = w_.row_view(i);
+          for (size_t e = 0; e < rv.len; ++e) {
+            const PosT p = pos_ptr[rv.cols[e]];
+            if (p >= 0) vi_ptr[static_cast<size_t>(p)] = rv.vals[e];
+          }
+          for (size_t p = 0; p < l_; ++p) {
+            const float vi_val = vi_ptr[p];
+            if (vi_val == 0.0f) continue;
+            const uint32_t c = static_cast<uint32_t>(rk_[rank_start + p]);
+            const size_t wb = wt_cp[c];
+            const size_t we = wt_cp[c + 1];
+            for (size_t widx = wb; widx < we; ++widx) {
+              const PosT posJ = pos_ptr[wt_row_ptr[widx]];
+              if (posJ >= 0) acc_ptr[static_cast<size_t>(posJ)] += vi_val * wt_vp[widx];
+            }
+          }
+          for (size_t p = 0; p < l_; ++p) {
+            const uint32_t j = static_cast<uint32_t>(rk_[rank_start + p]);
+            pos_ptr[j] = -1;
+            pairs[p] = {j, acc_ptr[p]};
+          }
+          std::sort(pairs.begin(), pairs.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+          const size_t at = rc_.row_ptr[i];
+          for (size_t p = 0; p < l_; ++p) {
+            rc_.cols[at + p] = pairs[p].first;
+            rc_.vals[at + p] = pairs[p].second;
+          }
+        };
+
+#ifdef _OPENMP
+        std::exception_ptr first_err = nullptr;
+        std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+        {
+          std::vector<PosT> pos_in_i;
+          std::vector<float> vi;
+          std::vector<float> row_acc;
+          std::vector<std::pair<uint32_t, float>> pairs;
+          try {
+            pos_in_i.assign(n_, PosT(-1));
+            vi.resize(l_);
+            row_acc.resize(l_);
+            pairs.resize(l_);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+#pragma omp barrier
+#pragma omp for schedule(dynamic, 32)
+          for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+              process_s1_row(static_cast<size_t>(ii), pos_in_i, vi, row_acc, pairs);
+            } catch (...) {
+#pragma omp critical
+              if (!first_err) first_err = std::current_exception();
+              failed.store(true, std::memory_order_relaxed);
+            }
+          }
+        }
+        if (first_err) std::rethrow_exception(first_err);
+#else
+        std::vector<PosT> pos_in_i(n_, PosT(-1));
         std::vector<float> vi(l_);
         std::vector<float> row_acc(l_);
         std::vector<std::pair<uint32_t, float>> pairs(l_);
+        for (size_t i = 0; i < n_; ++i)
+          process_s1_row(i, pos_in_i, vi, row_acc, pairs);
+#endif
+      };
+
+      if (use_pos16) {
+        if (use_row16)
+          run_s1.template operator()<int16_t, uint16_t>(wt_row16.data());
+        else
+          run_s1.template operator()<int16_t, uint32_t>(wt_row32.data());
+      } else {
+        if (use_row16)
+          run_s1.template operator()<int32_t, uint16_t>(wt_row16.data());
+        else
+          run_s1.template operator()<int32_t, uint32_t>(wt_row32.data());
+      }
+
+      w_.clear();
+      rc_storage_bytes_ = csr_bytes(rc_);
+      return;
+    }
+
+    // S > 1: build vi_nz CSR in 2 parallel passes over i = 0..n_-1.
+    std::vector<size_t> vi_rowptr(n_ + 1, 0);
+    std::vector<uint32_t> vi_cols;
+    std::vector<float> vi_vals;
+    {
+      auto build_vi = [&]<typename PosT>() {
+#ifdef _OPENMP
+        std::exception_ptr first_err = nullptr;
+        std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+        {
+          std::vector<PosT> pos_in_i;
+          std::vector<float> vi_tmp;
+          try {
+            pos_in_i.assign(n_, PosT(-1));
+            vi_tmp.assign(l_, 0.0f);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+#pragma omp barrier
+          if (!failed.load(std::memory_order_relaxed)) {
+            PosT* __restrict pos_ptr = pos_in_i.data();
+#pragma omp for schedule(static)
+            for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+              if (failed.load(std::memory_order_relaxed)) continue;
+              try {
+                const size_t i = static_cast<size_t>(ii);
+                const size_t rank_start = i * l_;
+                for (size_t p = 0; p < l_; ++p)
+                  pos_ptr[rk_[rank_start + p]] = static_cast<PosT>(p);
+                const auto rv = w_.row_view(i);
+                size_t cnt = 0;
+                for (size_t e = 0; e < rv.len; ++e) {
+                  if (rv.vals[e] != 0.0f && pos_ptr[rv.cols[e]] >= 0) ++cnt;
+                }
+                vi_rowptr[i + 1] = cnt;
+                for (size_t p = 0; p < l_; ++p) pos_ptr[rk_[rank_start + p]] = -1;
+              } catch (...) {
+#pragma omp critical
+                if (!first_err) first_err = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+          }
+#pragma omp single
+          {
+            if (!failed.load(std::memory_order_relaxed)) {
+              try {
+                for (size_t i = 0; i < n_; ++i) vi_rowptr[i + 1] += vi_rowptr[i];
+                const size_t total_vi = vi_rowptr[n_];
+                vi_cols.resize(total_vi);
+                vi_vals.resize(total_vi);
+              } catch (...) {
+#pragma omp critical
+                if (!first_err) first_err = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+          }
+          if (!failed.load(std::memory_order_relaxed)) {
+            PosT* __restrict pos_ptr = pos_in_i.data();
+            float* __restrict tmp_ptr = vi_tmp.data();
+#pragma omp for schedule(static)
+            for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+              if (failed.load(std::memory_order_relaxed)) continue;
+              try {
+                const size_t i = static_cast<size_t>(ii);
+                const size_t rank_start = i * l_;
+                for (size_t p = 0; p < l_; ++p)
+                  pos_ptr[rk_[rank_start + p]] = static_cast<PosT>(p);
+                const auto rv = w_.row_view(i);
+                for (size_t e = 0; e < rv.len; ++e) {
+                  const PosT p = pos_ptr[rv.cols[e]];
+                  if (p >= 0 && rv.vals[e] != 0.0f)
+                    tmp_ptr[static_cast<size_t>(p)] = rv.vals[e];
+                }
+                size_t at = vi_rowptr[i];
+                for (size_t p = 0; p < l_; ++p) {
+                  const float v = tmp_ptr[p];
+                  if (v != 0.0f) {
+                    vi_cols[at] = static_cast<uint32_t>(rk_[rank_start + p]);
+                    vi_vals[at] = v;
+                    ++at;
+                    tmp_ptr[p] = 0.0f;
+                  }
+                  pos_ptr[rk_[rank_start + p]] = -1;
+                }
+              } catch (...) {
+#pragma omp critical
+                if (!first_err) first_err = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+          }
+        }
+        if (first_err) std::rethrow_exception(first_err);
+#else
+        std::vector<PosT> pos_in_i(n_, PosT(-1));
+        std::vector<float> vi_tmp(l_, 0.0f);
         for (size_t i = 0; i < n_; ++i) {
-          process_row(i, pos_in_i, vi, row_acc, pairs);
+          const size_t rank_start = i * l_;
+          for (size_t p = 0; p < l_; ++p)
+            pos_in_i[rk_[rank_start + p]] = static_cast<PosT>(p);
+          const auto rv = w_.row_view(i);
+          size_t cnt = 0;
+          for (size_t e = 0; e < rv.len; ++e) {
+            if (rv.vals[e] != 0.0f && pos_in_i[rv.cols[e]] >= 0) ++cnt;
+          }
+          vi_rowptr[i + 1] = cnt;
+          for (size_t p = 0; p < l_; ++p) pos_in_i[rk_[rank_start + p]] = -1;
+        }
+        for (size_t i = 0; i < n_; ++i) vi_rowptr[i + 1] += vi_rowptr[i];
+        const size_t total_vi = vi_rowptr[n_];
+        vi_cols.resize(total_vi);
+        vi_vals.resize(total_vi);
+        for (size_t i = 0; i < n_; ++i) {
+          const size_t rank_start = i * l_;
+          for (size_t p = 0; p < l_; ++p)
+            pos_in_i[rk_[rank_start + p]] = static_cast<PosT>(p);
+          const auto rv = w_.row_view(i);
+          for (size_t e = 0; e < rv.len; ++e) {
+            const PosT p = pos_in_i[rv.cols[e]];
+            if (p >= 0 && rv.vals[e] != 0.0f)
+              vi_tmp[static_cast<size_t>(p)] = rv.vals[e];
+          }
+          size_t at = vi_rowptr[i];
+          for (size_t p = 0; p < l_; ++p) {
+            const float v = vi_tmp[p];
+            if (v != 0.0f) {
+              vi_cols[at] = static_cast<uint32_t>(rk_[rank_start + p]);
+              vi_vals[at] = v;
+              ++at;
+              vi_tmp[p] = 0.0f;
+            }
+            pos_in_i[rk_[rank_start + p]] = -1;
+          }
+        }
+#endif
+      };
+
+      if (use_pos16)
+        build_vi.template operator()<int16_t>();
+      else
+        build_vi.template operator()<int32_t>();
+    }
+
+    std::vector<float> rc_vals(nl, 0.0f);
+    size_t max_nr_s = 0;
+    for (size_t s = 0; s < S; ++s)
+      max_nr_s = std::max(max_nr_s, j_end[s] - j_start[s]);
+    const bool use_row16 = (max_nr_s <= 65535);
+    const size_t t_build =
+        (workers > 1 && n_ >= 1024) ? std::min(workers, size_t(32)) : 1;
+    std::vector<uint32_t> counts(t_build > 1 ? t_build * n_ : 0, 0);
+    std::vector<size_t> wt_colptr(n_ + 1, 0);
+    std::vector<uint16_t> wt_row16;
+    std::vector<uint32_t> wt_row32;
+    std::vector<float> wt_val;
+
+    const size_t* __restrict vi_rp = vi_rowptr.data();
+    const uint32_t* __restrict vi_cp = vi_cols.data();
+    const float* __restrict vi_vp = vi_vals.data();
+
+    for (size_t s = 0; s < S; ++s) {
+      const size_t j0 = j_start[s];
+      const size_t j1 = j_end[s];
+      const size_t nr_s = j1 - j0;
+      build_wt_slab(s, j0, j1, t_build, counts, wt_colptr, wt_row16, wt_row32,
+                    wt_val, use_row16);
+
+      if (M > 1) {
+        for (size_t ws = s * g; ws < (s + 1) * g; ++ws) w_.release_slab(ws);
+      } else if (s + 1 == S) {
+        w_.clear();
+      }
+
+      if (nr_s == 0) continue;
+
+      auto gustavson_slab = [&]<typename PosT, typename RowT>(const RowT* __restrict wt_row_ptr) {
+        const size_t* __restrict wt_cp = wt_colptr.data();
+        const float* __restrict wt_vp = wt_val.data();
+        float* __restrict rc_vp = rc_vals.data();
+        const uint32_t u_j0 = static_cast<uint32_t>(j0);
+        const uint32_t u_j1 = static_cast<uint32_t>(j1);
+
+        auto process_slab_row = [&](size_t i,
+                                    std::vector<PosT>& pos_in_i,
+                                    std::vector<uint32_t>& active_posJ,
+                                    std::vector<float>& row_acc) {
+          PosT* __restrict pos_ptr = pos_in_i.data();
+          uint32_t* __restrict act_ptr = active_posJ.data();
+          float* __restrict acc_ptr = row_acc.data();
+          size_t active_cnt = 0;
+          const size_t rank_start = i * l_;
+          for (size_t posJ = 0; posJ < l_; ++posJ) {
+            const uint32_t j = static_cast<uint32_t>(rk_[rank_start + posJ]);
+            if (j >= u_j0 && j < u_j1) {
+              pos_ptr[j - u_j0] = static_cast<PosT>(active_cnt);
+              act_ptr[active_cnt] = static_cast<uint32_t>(posJ);
+              acc_ptr[active_cnt] = 0.0f;
+              ++active_cnt;
+            }
+          }
+          if (active_cnt == 0) return;
+
+          const size_t vb = vi_rp[i];
+          const size_t ve = vi_rp[i + 1];
+          for (size_t e = vb; e < ve; ++e) {
+            const uint32_t c = vi_cp[e];
+            const float vi_val = vi_vp[e];
+            const size_t wb = wt_cp[c];
+            const size_t we = wt_cp[c + 1];
+            for (size_t widx = wb; widx < we; ++widx) {
+              const PosT kslot = pos_ptr[wt_row_ptr[widx]];
+              if (kslot >= 0) {
+                acc_ptr[static_cast<size_t>(kslot)] += vi_val * wt_vp[widx];
+              }
+            }
+          }
+
+          float* __restrict dst = rc_vp + rank_start;
+          for (size_t kslot = 0; kslot < active_cnt; ++kslot) {
+            const size_t posJ = act_ptr[kslot];
+            dst[posJ] = acc_ptr[kslot];
+            const uint32_t j = static_cast<uint32_t>(rk_[rank_start + posJ]);
+            pos_ptr[j - u_j0] = -1;
+          }
+        };
+
+#ifdef _OPENMP
+        std::exception_ptr first_err = nullptr;
+        std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+        {
+          std::vector<PosT> pos_in_i;
+          std::vector<uint32_t> active_posJ;
+          std::vector<float> row_acc;
+          try {
+            pos_in_i.assign(nr_s, PosT(-1));
+            active_posJ.resize(l_);
+            row_acc.resize(l_);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+#pragma omp barrier
+#pragma omp for schedule(dynamic, 32)
+          for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+              process_slab_row(static_cast<size_t>(ii), pos_in_i, active_posJ,
+                               row_acc);
+            } catch (...) {
+#pragma omp critical
+              if (!first_err) first_err = std::current_exception();
+              failed.store(true, std::memory_order_relaxed);
+            }
+          }
+        }
+        if (first_err) std::rethrow_exception(first_err);
+#else
+        std::vector<PosT> pos_in_i(nr_s, PosT(-1));
+        std::vector<uint32_t> active_posJ(l_);
+        std::vector<float> row_acc(l_);
+        for (size_t i = 0; i < n_; ++i)
+          process_slab_row(i, pos_in_i, active_posJ, row_acc);
+#endif
+      };
+
+      if (use_pos16) {
+        if (use_row16)
+          gustavson_slab.template operator()<int16_t, uint16_t>(wt_row16.data());
+        else
+          gustavson_slab.template operator()<int16_t, uint32_t>(wt_row32.data());
+      } else {
+        if (use_row16)
+          gustavson_slab.template operator()<int32_t, uint16_t>(wt_row16.data());
+        else
+          gustavson_slab.template operator()<int32_t, uint32_t>(wt_row32.data());
+      }
+    }
+
+    // Free all intermediates BEFORE allocating rc_.
+    w_.clear();
+    std::vector<size_t>().swap(vi_rowptr);
+    std::vector<uint32_t>().swap(vi_cols);
+    std::vector<float>().swap(vi_vals);
+    std::vector<uint32_t>().swap(counts);
+    std::vector<size_t>().swap(wt_colptr);
+    std::vector<uint16_t>().swap(wt_row16);
+    std::vector<uint32_t>().swap(wt_row32);
+    std::vector<float>().swap(wt_val);
+
+    std::vector<size_t> rc_counts(n_, l_);
+    rc_ = allocate_sparse(n_, rc_counts, nl);
+    std::vector<size_t>().swap(rc_counts);
+
+#ifdef _OPENMP
+    std::exception_ptr sort_err = nullptr;
+    std::atomic<bool> sort_failed{false};
+#pragma omp parallel if (n_ > 1)
+    {
+      std::vector<std::pair<uint32_t, float>> pairs;
+      try {
+        pairs.resize(l_);
+      } catch (...) {
+#pragma omp critical
+        if (!sort_err) sort_err = std::current_exception();
+        sort_failed.store(true, std::memory_order_relaxed);
+      }
+#pragma omp barrier
+#pragma omp for schedule(static)
+      for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(n_); ++ii) {
+        if (sort_failed.load(std::memory_order_relaxed)) continue;
+        try {
+          const size_t i = static_cast<size_t>(ii);
+          const size_t rank_start = i * l_;
+          for (size_t p = 0; p < l_; ++p) {
+            pairs[p] = {static_cast<uint32_t>(rk_[rank_start + p]),
+                        rc_vals[rank_start + p]};
+          }
+          std::sort(pairs.begin(), pairs.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+          const size_t at = rc_.row_ptr[i];
+          for (size_t p = 0; p < l_; ++p) {
+            rc_.cols[at + p] = pairs[p].first;
+            rc_.vals[at + p] = pairs[p].second;
+          }
+        } catch (...) {
+#pragma omp critical
+          if (!sort_err) sort_err = std::current_exception();
+          sort_failed.store(true, std::memory_order_relaxed);
         }
       }
-#endif
     }
-    w_ = SparseRows();
-    std::vector<double>().swap(colsum_);
+    if (sort_err) std::rethrow_exception(sort_err);
+#else
+    std::vector<std::pair<uint32_t, float>> pairs(l_);
+    for (size_t i = 0; i < n_; ++i) {
+      const size_t rank_start = i * l_;
+      for (size_t p = 0; p < l_; ++p) {
+        pairs[p] = {static_cast<uint32_t>(rk_[rank_start + p]),
+                    rc_vals[rank_start + p]};
+      }
+      std::sort(pairs.begin(), pairs.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      const size_t at = rc_.row_ptr[i];
+      for (size_t p = 0; p < l_; ++p) {
+        rc_.cols[at + p] = pairs[p].first;
+        rc_.vals[at + p] = pairs[p].second;
+      }
+    }
+#endif
+
+    std::vector<float>().swap(rc_vals);
+    rc_storage_bytes_ = csr_bytes(rc_);
   }
 
   void f8() {
@@ -768,20 +1531,57 @@ class BFSTreeCore {
                     "F8 live matrices"),
         "F8 peak"));
     colsum2_.assign(n_, 1.0);
-    for (size_t a = 0; a < n_; ++a)
-      rc_.for_each_in_row((SparseRows::size_type)a,
-                          [&](SparseRows::size_type c, float v) {
-                            colsum2_[c] += (double)v;
-                          });
-    rc8_ = allocate_sparse(n_, row_counts(rc_), rc_.nnz());
+    const size_t threads = std::min(openmp_worker_count(), n_);
+#ifdef _OPENMP
+    if (threads > 1 && rc_.nnz() >= 200000) {
+#pragma omp parallel num_threads((int)threads)
+      {
+        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+        const size_t c_lo = (n_ / threads) * tid + ((n_ % threads) * tid) / threads;
+        const size_t c_hi =
+            (n_ / threads) * (tid + 1) + ((n_ % threads) * (tid + 1)) / threads;
+        if (c_lo < c_hi) {
+          const SparseRows::size_type u_lo = static_cast<SparseRows::size_type>(c_lo);
+          const SparseRows::size_type u_hi = static_cast<SparseRows::size_type>(c_hi);
+          double* __restrict cs2 = colsum2_.data();
+          const auto* __restrict rp = rc_.row_ptr.data();
+          const auto* __restrict cols = rc_.cols.data();
+          const float* __restrict vals = rc_.vals.data();
+          for (size_t a = 0; a < n_; ++a) {
+            const size_t rb = rp[a];
+            const size_t re = rp[a + 1];
+            const auto* it = std::lower_bound(cols + rb, cols + re, u_lo);
+            for (size_t e = static_cast<size_t>(it - cols);
+                 e < re && cols[e] < u_hi; ++e) {
+              cs2[cols[e]] += static_cast<double>(vals[e]);
+            }
+          }
+        }
+      }
+    } else
+#else
+    (void)threads;
+#endif
+    {
+      double* __restrict cs2 = colsum2_.data();
+      const size_t nnz_rc = rc_.nnz();
+      const auto* __restrict cols = rc_.cols.data();
+      const float* __restrict vals = rc_.vals.data();
+      for (size_t e = 0; e < nnz_rc; ++e) {
+        cs2[cols[e]] += static_cast<double>(vals[e]);
+      }
+    }
+    rc_storage_bytes_ = csr_bytes(rc_);
+    // NOTE: rc() is empty after f8(); rc_ is moved into rc8_ and normalized in place.
+    rc8_ = std::move(rc_);
+    rc_ = SparseRows();
     for_each_row([&](size_t a) {
-      const auto begin = rc_.row_ptr[a];
-      const auto end = rc_.row_ptr[a + 1];
+      const auto begin = rc8_.row_ptr[a];
+      const auto end = rc8_.row_ptr[a + 1];
       for (auto at = begin; at < end; ++at) {
-        const auto c = rc_.cols[at];
-        rc8_.cols[at] = c;
+        const auto c = rc8_.cols[at];
         rc8_.vals[at] = static_cast<float>(
-            static_cast<double>(rc_.vals[at]) / colsum2_[c]);
+            static_cast<double>(rc8_.vals[at]) / colsum2_[c]);
       }
     });
   }
@@ -803,7 +1603,28 @@ class BFSTreeCore {
     f9();
   }
 
-  const SparseRows& w_raw() const { return w_; }
+  // Compat: builds a SparseRows copy on demand (empty once W is released).
+  const SparseRows& w_raw() const {
+    wCompat_ = SparseRows();
+    if (n_ == 0 || w_.rows() != n_) return wCompat_;
+    wCompat_.row_ptr.assign(n_ + 1, 0);
+    size_t total = 0;
+    for (size_t r = 0; r < n_; ++r) {
+      total += w_.row_view(r).len;
+      wCompat_.row_ptr[r + 1] = (SparseRows::offset_type)total;
+    }
+    wCompat_.cols.resize(total);
+    wCompat_.vals.resize(total);
+    size_t at = 0;
+    for (size_t r = 0; r < n_; ++r) {
+      const bfstree_detail::ChunkedSparseRows::RowView rv = w_.row_view(r);
+      for (size_t i = 0; i < rv.len; ++i, ++at) {
+        wCompat_.cols[at] = (SparseRows::size_type)rv.cols[i];
+        wCompat_.vals[at] = rv.vals[i];
+      }
+    }
+    return wCompat_;
+  }
   const std::vector<double>& colsum() const { return colsum_; }
   const SparseRows& rc() const { return rc_; }
   const SparseRows& rc8() const { return rc8_; }
@@ -812,6 +1633,7 @@ class BFSTreeCore {
   size_t w_touched() const { return w_touched_; }
   size_t dense_bytes() const { return 0; }
   size_t w_bytes() const { return w_storage_bytes_; }
+  size_t rc_bytes() const noexcept { return rc_storage_bytes_; }
   static size_t csr_bytes(const SparseRows& m) {
     return checked_add(
         checked_mul(m.nnz(), sizeof(SparseRows::size_type) + sizeof(float),
@@ -827,11 +1649,11 @@ class BFSTreeCore {
           "BFSTree: raw W is released after F7; checkpoint it after F5");
     uint64_t h = 14695981039346656037ULL;
     for (size_t r = 0; r < n_; ++r) {
-      size_t at = w_.row_ptr[r];
+      const bfstree_detail::ChunkedSparseRows::RowView rv = w_.row_view(r);
+      size_t at = 0;
       for (size_t c = 0; c < n_; ++c) {
         float value = 0.0f;
-        if (at < w_.row_ptr[r + 1] && w_.cols[at] == c)
-          value = w_.vals[at++];
+        if (at < rv.len && rv.cols[at] == c) value = rv.vals[at++];
         uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
         for (size_t b = 0; b < sizeof(bits); ++b) {
@@ -1082,15 +1904,6 @@ class BFSTreeCore {
     if (self > 0) rk_.swap_elems(start, start + self);
   }
 
-  struct F5Occurrence {
-    uint32_t q;
-    uint32_t pos;
-  };
-  struct ScratchRow {
-    std::vector<uint32_t> cols;
-    std::vector<float> vals;
-  };
-
   static uint64_t fnv_bytes(const void* p, size_t nbytes) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     uint64_t h = 14695981039346656037ULL;
@@ -1155,49 +1968,92 @@ class BFSTreeCore {
     return counts;
   }
 
-  void build_scratch_support() {
-    const size_t upper = checked_mul(rank_elements(n_, l_), 2,
-                                     "F1/F2 support upper bound");
-    const size_t workers = openmp_worker_count();
-    const size_t error_storage = parallel_error_storage_bytes();
-    const size_t normalization_row_scratch = std::max(
-        checked_mul(checked_add(n_, l_, "normalization row events"),
-                    sizeof(uint64_t) * 2, "normalization event scratch"),
-        checked_mul(l_, sizeof(float), "normalization sort scratch"));
-    const size_t normalization_parallel = checked_add(
-        checked_mul(workers, normalization_row_scratch,
-                    "normalization worker scratch"),
-        error_storage, "normalization parallel scratch");
-    const size_t estimate = checked_add(
-        checked_add(external_rank_bytes_,
-                    checked_mul(rk_.size(), sizeof(int), "rank copy"),
-                    "input ranks"),
-        checked_add(checked_mul(upper, 16, "keyed scratch capacity"),
-                    checked_mul(n_, 64, "scratch row metadata"),
-                    "keyed scratch"),
-        "F1/F2 peak");
-    require_budget(checked_add(estimate, normalization_parallel,
-                               "F1/F2 parallel peak"));
-    scratch_.resize(n_);
-    for (size_t q = 0; q < n_; ++q)
-      for (size_t p = 0; p < l_; ++p) {
-        const uint32_t img = (uint32_t)rk_[q * l_ + p];
-        scratch_[q].cols.push_back(img);
-        scratch_[img].cols.push_back((uint32_t)q);
-      }
-    for (ScratchRow& row : scratch_) {
-      std::sort(row.cols.begin(), row.cols.end());
-      row.cols.erase(std::unique(row.cols.begin(), row.cols.end()), row.cols.end());
-      row.vals.assign(row.cols.size(), 0.0f);
-    }
+  void gather_support_row(size_t a, std::vector<uint32_t>& buf) const {
+    buf.clear();
+    buf.reserve(l_ + (inv_rowptr_[a + 1] - inv_rowptr_[a]));
+    for (size_t p = 0; p < l_; ++p) buf.push_back((uint32_t)rk_[a * l_ + p]);
+    for (size_t i = inv_rowptr_[a]; i < inv_rowptr_[a + 1]; ++i)
+      buf.push_back(inv_col_[i]);
+    std::sort(buf.begin(), buf.end());
+    buf.erase(std::unique(buf.begin(), buf.end()), buf.end());
   }
 
-  size_t scratch_index(size_t row, uint32_t col) const {
-    const auto& cols = scratch_[row].cols;
-    const auto it = std::lower_bound(cols.begin(), cols.end(), col);
-    if (it == cols.end() || *it != col)
-      throw std::runtime_error("BFSTree: F1/F2 event escaped keyed support");
-    return (size_t)std::distance(cols.begin(), it);
+  // Requires the rank inverse (inv_rowptr_/inv_col_) to be built.
+  void build_scratch_support() {
+    if (inv_rowptr_.size() != n_ + 1)
+      throw std::runtime_error("BFSTree: rank inverse required for scratch support");
+    scratch_.clear();
+    scratch_.row_ptr.assign(n_ + 1, 0);
+#ifdef _OPENMP
+    std::exception_ptr first_err = nullptr;
+    std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+    {
+      std::vector<uint32_t> buf;
+#pragma omp for schedule(static)
+      for (std::ptrdiff_t aa = 0; aa < static_cast<std::ptrdiff_t>(n_); ++aa) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+          const size_t a = static_cast<size_t>(aa);
+          gather_support_row(a, buf);
+          scratch_.row_ptr[a + 1] = buf.size();
+        } catch (...) {
+#pragma omp critical
+          if (!first_err) first_err = std::current_exception();
+          failed.store(true, std::memory_order_relaxed);
+        }
+      }
+#pragma omp single
+      {
+        if (!failed.load(std::memory_order_relaxed)) {
+          try {
+            for (size_t a = 0; a < n_; ++a)
+              scratch_.row_ptr[a + 1] += scratch_.row_ptr[a];
+            const size_t total = scratch_.row_ptr[n_];
+            scratch_.cols.resize(total);
+            scratch_.vals.assign(total, 0.0f);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+      if (!failed.load(std::memory_order_relaxed)) {
+#pragma omp for schedule(static)
+        for (std::ptrdiff_t aa = 0; aa < static_cast<std::ptrdiff_t>(n_); ++aa) {
+          if (failed.load(std::memory_order_relaxed)) continue;
+          try {
+            const size_t a = static_cast<size_t>(aa);
+            gather_support_row(a, buf);
+            std::copy(buf.begin(), buf.end(),
+                      scratch_.cols.begin() + scratch_.row_ptr[a]);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+#else
+    std::vector<uint32_t> buf;
+    for (size_t a = 0; a < n_; ++a) {
+      gather_support_row(a, buf);
+      scratch_.row_ptr[a + 1] = buf.size();
+    }
+    for (size_t a = 0; a < n_; ++a)
+      scratch_.row_ptr[a + 1] += scratch_.row_ptr[a];
+    const size_t total = scratch_.row_ptr[n_];
+    scratch_.cols.resize(total);
+    scratch_.vals.assign(total, 0.0f);
+    for (size_t a = 0; a < n_; ++a) {
+      gather_support_row(a, buf);
+      std::copy(buf.begin(), buf.end(),
+                scratch_.cols.begin() + scratch_.row_ptr[a]);
+    }
+#endif
   }
 
   void build_rank_inverse() {
@@ -1222,14 +2078,10 @@ class BFSTreeCore {
     }
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads((int)workers)
+#pragma omp parallel for num_threads((int)workers) schedule(static, 1)
 #endif
-    {
-#ifdef _OPENMP
-      const size_t tid = (size_t)omp_get_thread_num();
-#else
-      const size_t tid = 0;
-#endif
+    for (long tt = 0; tt < (long)workers; ++tt) {
+      const size_t tid = (size_t)tt;
       size_t* local_counts = counts.data() + tid * n_;
       const size_t qs = q_begin[tid];
       const size_t qe = q_begin[tid + 1];
@@ -1254,14 +2106,10 @@ class BFSTreeCore {
     inv_rowptr_[n_] = prefix;
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads((int)workers)
+#pragma omp parallel for num_threads((int)workers) schedule(static, 1)
 #endif
-    {
-#ifdef _OPENMP
-      const size_t tid = (size_t)omp_get_thread_num();
-#else
-      const size_t tid = 0;
-#endif
+    for (long tt = 0; tt < (long)workers; ++tt) {
+      const size_t tid = (size_t)tt;
       size_t* write_pos = counts.data() + tid * n_;
       const size_t qs = q_begin[tid];
       const size_t qe = q_begin[tid + 1];
@@ -1288,13 +2136,26 @@ class BFSTreeCore {
     std::vector<uint32_t>().swap(inv_pos32_);
   }
 
-  void compute_rank_normalization(int type) {
-    build_rank_inverse();
+  void compute_rank_normalization(int type, bool rebuild_inverse = true) {
+    if (rebuild_inverse) build_rank_inverse();
     const bool use_pos16 = (l_ <= 65535);
     auto inv_pos = [&](size_t idx) -> uint32_t {
       return use_pos16 ? (uint32_t)inv_pos16_[idx] : inv_pos32_[idx];
     };
-    for_each_row([&](size_t a) {
+
+    auto process_norm_row = [&](size_t a,
+                                std::vector<int32_t>& col_to_idx,
+                                std::vector<float>& scores,
+                                std::vector<std::pair<float, int>>& items) {
+      const size_t sb = scratch_.row_ptr[a];
+      const size_t se = scratch_.row_ptr[a + 1];
+      int32_t* __restrict c2i = col_to_idx.data();
+      const uint32_t* __restrict scols = scratch_.cols.data();
+      float* __restrict svals = scratch_.vals.data() + sb;
+      for (size_t idx = sb; idx < se; ++idx) {
+        c2i[scols[idx]] = static_cast<int32_t>(idx - sb);
+      }
+
       auto apply_event = [&](uint32_t eq, uint32_t epos, uint32_t ecol,
                              uint8_t eside) {
 #ifdef BFSTREE_TEST_MUTATIONS
@@ -1304,27 +2165,31 @@ class BFSTreeCore {
 #endif
         (void)eq;
         (void)eside;
-        float& value = scratch_[a].vals[scratch_index(a, ecol)];
-        const float weight = (float)(l_ - epos);
-        if (type == 1)
-          value += weight;
-        else
-          value = minZero(value, weight);
+        const int32_t idx = c2i[ecol];
+        if (idx >= 0) {
+          float& value = svals[static_cast<size_t>(idx)];
+          const float weight = static_cast<float>(l_ - epos);
+          if (type == 1)
+            value += weight;
+          else
+            value = minZero(value, weight);
+        }
       };
 
       const size_t inv_start = inv_rowptr_[a];
       const size_t inv_end = inv_rowptr_[a + 1];
-      const uint32_t ua = (uint32_t)a;
+      const uint32_t ua = static_cast<uint32_t>(a);
       size_t i = inv_start;
       size_t p = 0;
       while (i < inv_end && p < l_) {
         const uint32_t iq = inv_col_[i];
         const uint32_t ip = inv_pos(i);
-        if (iq < ua || (iq == ua && ip < (uint32_t)p)) {
+        if (iq < ua || (iq == ua && ip < static_cast<uint32_t>(p))) {
           apply_event(iq, ip, iq, 1);
           ++i;
         } else {
-          apply_event(ua, (uint32_t)p, (uint32_t)rk_[a * l_ + p], 0);
+          apply_event(ua, static_cast<uint32_t>(p),
+                      static_cast<uint32_t>(rk_[a * l_ + p]), 0);
           ++p;
         }
       }
@@ -1333,11 +2198,59 @@ class BFSTreeCore {
         ++i;
       }
       while (p < l_) {
-        apply_event(ua, (uint32_t)p, (uint32_t)rk_[a * l_ + p], 0);
+        apply_event(ua, static_cast<uint32_t>(p),
+                    static_cast<uint32_t>(rk_[a * l_ + p]), 0);
         ++p;
       }
-    });
-    exec_sort_ranked_lists();
+
+      for (size_t idx = sb; idx < se; ++idx) {
+        c2i[scols[idx]] = -1;
+      }
+
+      // Fused row sort: compute_rank_normalization only reads rk_[a] and inv_*,
+      // never rk_[b] for b != a, so sorting row a here is bit-identical.
+      rankingSort_scratch(a, col_to_idx, scores, items);
+    };
+
+#ifdef _OPENMP
+    std::exception_ptr first_err = nullptr;
+    std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+    {
+      std::vector<int32_t> col_to_idx;
+      std::vector<float> scores;
+      std::vector<std::pair<float, int>> items;
+      try {
+        col_to_idx.assign(n_, -1);
+        scores.resize(l_);
+        items.resize(l_);
+      } catch (...) {
+#pragma omp critical
+        if (!first_err) first_err = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+#pragma omp barrier
+#pragma omp for schedule(static)
+      for (std::ptrdiff_t aa = 0; aa < static_cast<std::ptrdiff_t>(n_); ++aa) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+          process_norm_row(static_cast<size_t>(aa), col_to_idx, scores, items);
+        } catch (...) {
+#pragma omp critical
+          if (!first_err) first_err = std::current_exception();
+          failed.store(true, std::memory_order_relaxed);
+        }
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+#else
+    std::vector<int32_t> col_to_idx(n_, -1);
+    std::vector<float> scores(l_);
+    std::vector<std::pair<float, int>> items(l_);
+    for (size_t a = 0; a < n_; ++a) {
+      process_norm_row(a, col_to_idx, scores, items);
+    }
+#endif
   }
 
   static float minZero(float x, float y) {
@@ -1352,11 +2265,11 @@ class BFSTreeCore {
       pos_in_row[(size_t)rk_[start + p]] = static_cast<int32_t>(p);
       scores[p] = 0.0f;
     }
-    const auto& srow = scratch_[row];
-    const size_t m = srow.cols.size();
-    for (size_t idx = 0; idx < m; ++idx) {
-      if (int32_t p = pos_in_row[srow.cols[idx]]; p >= 0) {
-        scores[(size_t)p] = srow.vals[idx];
+    const size_t sb = scratch_.row_ptr[row];
+    const size_t se = scratch_.row_ptr[row + 1];
+    for (size_t idx = sb; idx < se; ++idx) {
+      if (int32_t p = pos_in_row[scratch_.cols[idx]]; p >= 0) {
+        scores[(size_t)p] = scratch_.vals[idx];
       }
     }
     for (size_t p = 0; p < l_; ++p) {
@@ -1365,134 +2278,316 @@ class BFSTreeCore {
     sort_row_by_scores(row, scores, items);
   }
 
-  void exec_sort_ranked_lists() {
-    for_each_sort_row([&](size_t i, std::vector<int32_t>& pos_in_row,
-                          std::vector<float>& scores,
-                          std::vector<std::pair<float, int>>& items) {
-      rankingSort_scratch(i, pos_in_row, scores, items);
-    });
-  }
-
   void compute_rank_correlation() {
-    const size_t map_bytes = checked_add(
-        checked_mul(checked_mul(n_, (size_t)topK_ + 1, "RBO map entries"),
-                    64, "RBO map nodes"),
-        checked_mul(n_, 64, "RBO map rows"), "RBO maps");
-    require_budget(checked_add(
-        checked_add(external_rank_bytes_,
-                    checked_mul(rk_.size(), sizeof(int), "rank copy"),
-                    "input ranks"),
-        checked_add(
-            checked_add(map_bytes, scratch_bytes(), "F3 peak"),
-            parallel_error_storage_bytes(), "F3 parallel error storage"),
-        "F3 peak"));
-    imgCor_.clear();
-    imgCor_.resize(n_);
-    for_each_row([&](size_t q) {
-      imgCor_[q][(int)q] = 1.0f;
+    ic_.clear();
+    ic_.row_ptr.assign(n_ + 1, 0);
+    // Pass 1: count distinct columns per row ({q} and the top-K images).
+#ifdef _OPENMP
+    std::exception_ptr first_err = nullptr;
+    std::atomic<bool> failed{false};
+#pragma omp parallel if (n_ > 1)
+    {
+      std::vector<uint32_t> ids;
+      std::vector<std::pair<uint32_t, float>> ent;
+#pragma omp for schedule(static)
+      for (std::ptrdiff_t qq = 0; qq < static_cast<std::ptrdiff_t>(n_); ++qq) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+          const size_t q = static_cast<size_t>(qq);
+          ids.clear();
+          ids.push_back(static_cast<uint32_t>(q));
+          for (int pos = 0; pos < topK_; ++pos)
+            ids.push_back(static_cast<uint32_t>(rk_[q * l_ + static_cast<size_t>(pos)]));
+          std::sort(ids.begin(), ids.end());
+          ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+          ic_.row_ptr[q + 1] = ids.size();
+        } catch (...) {
+#pragma omp critical
+          if (!first_err) first_err = std::current_exception();
+          failed.store(true, std::memory_order_relaxed);
+        }
+      }
+#pragma omp single
+      {
+        if (!failed.load(std::memory_order_relaxed)) {
+          try {
+            for (size_t q = 0; q < n_; ++q) ic_.row_ptr[q + 1] += ic_.row_ptr[q];
+            const size_t total = ic_.row_ptr[n_];
+            ic_.cols.resize(total);
+            ic_.vals.resize(total);
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+      if (!failed.load(std::memory_order_relaxed)) {
+#pragma omp for schedule(static)
+        for (std::ptrdiff_t qq = 0; qq < static_cast<std::ptrdiff_t>(n_); ++qq) {
+          if (failed.load(std::memory_order_relaxed)) continue;
+          try {
+            const size_t q = static_cast<size_t>(qq);
+            ent.clear();
+            ent.emplace_back(static_cast<uint32_t>(q), 1.0f);
+            for (int pos = 0; pos < topK_; ++pos) {
+              const int img = rk_[q * l_ + static_cast<size_t>(pos)];
+              const float r = RankMetrics::rbo(
+                  rk_, q * l_, rk_, static_cast<size_t>(img) * l_, topK_, 0.7f);
+              ent.emplace_back(static_cast<uint32_t>(img), r);
+            }
+            std::stable_sort(ent.begin(), ent.end(),
+                             [](const std::pair<uint32_t, float>& x,
+                                const std::pair<uint32_t, float>& y) {
+                               return x.first < y.first;
+                             });
+            size_t at = ic_.row_ptr[q];
+            size_t i = 0;
+            while (i < ent.size()) {
+              size_t j = i;
+              while (j + 1 < ent.size() && ent[j + 1].first == ent[i].first) ++j;
+              ic_.cols[at] = ent[i].first;
+              ic_.vals[at] = ent[j].second;
+              ++at;
+              i = j + 1;
+            }
+          } catch (...) {
+#pragma omp critical
+            if (!first_err) first_err = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+#else
+    std::vector<uint32_t> ids;
+    for (size_t q = 0; q < n_; ++q) {
+      ids.clear();
+      ids.push_back(static_cast<uint32_t>(q));
+      for (int pos = 0; pos < topK_; ++pos)
+        ids.push_back(static_cast<uint32_t>(rk_[q * l_ + static_cast<size_t>(pos)]));
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      ic_.row_ptr[q + 1] = ids.size();
+    }
+    for (size_t q = 0; q < n_; ++q) ic_.row_ptr[q + 1] += ic_.row_ptr[q];
+    const size_t total = ic_.row_ptr[n_];
+    ic_.cols.resize(total);
+    ic_.vals.resize(total);
+    std::vector<std::pair<uint32_t, float>> ent;
+    for (size_t q = 0; q < n_; ++q) {
+      ent.clear();
+      ent.emplace_back(static_cast<uint32_t>(q), 1.0f);
       for (int pos = 0; pos < topK_; ++pos) {
-        const int img = rk_[q * l_ + (size_t)pos];
-        imgCor_[q][img] = RankMetrics::rbo(rk_, q * l_, rk_, (size_t)img * l_, topK_, 0.7f);
+        const int img = rk_[q * l_ + static_cast<size_t>(pos)];
+        const float r = RankMetrics::rbo(
+            rk_, q * l_, rk_, static_cast<size_t>(img) * l_, topK_, 0.7f);
+        ent.emplace_back(static_cast<uint32_t>(img), r);
       }
-    });
-  }
-
-  size_t scratch_bytes() const {
-    size_t bytes = checked_mul(n_, sizeof(ScratchRow), "scratch rows");
-    for (const ScratchRow& row : scratch_)
-      bytes = checked_add(
-          bytes, checked_mul(row.cols.size(),
-                             sizeof(uint32_t) + sizeof(float),
-                             "scratch values"),
-          "scratch bytes");
-    return bytes;
-  }
-
-  void release_scratch() {
-    std::vector<ScratchRow>().swap(scratch_);
-  }
-
-  static void collect_l1(size_t q, const RkView& rk, size_t l,
-                         int k, std::vector<uint32_t>& l1) {
-    l1.clear();
-    l1.reserve((size_t)k);
-    l1.push_back((uint32_t)q);
-    for (int i = 1; i < k; ++i)
-      l1.push_back((uint32_t)rk[q * l + (size_t)i]);
-  }
-
-  void build_f5_inverse() {
-    std::vector<size_t> count1(n_, 0), count2(n_, 0);
-    std::vector<uint32_t> l1, l2;
-    const size_t l2_bound = checked_mul((size_t)topK_ - 1,
-                                        (size_t)topK_ - 1,
-                                        "F5 l2 row buffer");
-    l1.reserve((size_t)topK_);
-    l2.reserve(l2_bound);
-    for (size_t q = 0; q < n_; ++q) {
-      collect_l1(q, rk_, l_, topK_, l1);
-      for (uint32_t id : l1) ++count1[id];
-      l2.clear();
-      for (int i = 1; i < topK_; ++i) {
-        const uint32_t img_i = l1[(size_t)i];
-        for (int j = 1; j < topK_; ++j)
-          l2.push_back((uint32_t)rk_[(size_t)img_i * l_ + (size_t)j]);
+      std::stable_sort(ent.begin(), ent.end(),
+                       [](const std::pair<uint32_t, float>& x,
+                          const std::pair<uint32_t, float>& y) {
+                         return x.first < y.first;
+                       });
+      size_t at = ic_.row_ptr[q];
+      size_t i = 0;
+      while (i < ent.size()) {
+        size_t j = i;
+        while (j + 1 < ent.size() && ent[j + 1].first == ent[i].first) ++j;
+        ic_.cols[at] = ent[i].first;
+        ic_.vals[at] = ent[j].second;
+        ++at;
+        i = j + 1;
       }
-      std::sort(l2.begin(), l2.end());
-      l2.erase(std::unique(l2.begin(), l2.end()), l2.end());
-      for (uint32_t id : l2) ++count2[id];
     }
-    const size_t total1 = checked_total(count1, "F5 l1 index");
-    const size_t total2 = checked_total(count2, "F5 l2 query schedule");
-    const size_t upper_occurrences = checked_add(total1, total2,
-                                                 "F5 occurrence index");
+#endif
+  }
+
+  size_t scratch_bytes() const { return scratch_.storage_bytes(); }
+
+  void release_scratch() { scratch_.clear(); }
+
+  void build_f5_inverse(const std::vector<uint32_t>& rk_topK) {
+    const size_t k = static_cast<size_t>(topK_);
+    const size_t workers =
+        (openmp_worker_count() > 1 && n_ >= 1024)
+            ? std::min(openmp_worker_count(), size_t(32))
+            : 1;
+    std::vector<size_t> q_begin(workers + 1, 0);
+    for (size_t t = 0; t <= workers; ++t) {
+      q_begin[t] = (n_ / workers) * t + ((n_ % workers) * t) / workers;
+    }
+
+    std::vector<uint32_t> cnt1(workers * n_, 0);
+    std::vector<uint32_t> cnt2(workers * n_, 0);
+    const uint32_t* __restrict rk_k = rk_topK.data();
+
+#ifdef _OPENMP
+    if (workers > 1) {
+#pragma omp parallel num_threads((int)workers)
+      {
+        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+        std::vector<uint16_t> seen(n_, 0);
+        uint16_t ep = 0;
+        uint16_t* __restrict seen_p = seen.data();
+        uint32_t* __restrict c1 = cnt1.data() + tid * n_;
+        uint32_t* __restrict c2 = cnt2.data() + tid * n_;
+        const size_t qs = q_begin[tid];
+        const size_t qe = q_begin[tid + 1];
+        for (size_t q = qs; q < qe; ++q) {
+          const uint32_t* __restrict l1 = rk_k + q * k;
+          for (size_t i = 0; i < k; ++i) ++c1[l1[i]];
+          ++ep;
+          if (ep == 0) {
+            std::fill(seen.begin(), seen.end(), uint16_t{0});
+            ep = 1;
+          }
+          for (size_t i = 1; i < k; ++i) {
+            const uint32_t* __restrict row_i = rk_k + static_cast<size_t>(l1[i]) * k;
+            for (size_t j = 1; j < k; ++j) {
+              const uint32_t id = row_i[j];
+              if (seen_p[id] != ep) {
+                seen_p[id] = ep;
+                ++c2[id];
+              }
+            }
+          }
+        }
+      }
+    } else
+#endif
+    {
+      std::vector<uint16_t> seen(n_, 0);
+      uint16_t ep = 0;
+      uint16_t* __restrict seen_p = seen.data();
+      uint32_t* __restrict c1 = cnt1.data();
+      uint32_t* __restrict c2 = cnt2.data();
+      for (size_t q = 0; q < n_; ++q) {
+        const uint32_t* __restrict l1 = rk_k + q * k;
+        for (size_t i = 0; i < k; ++i) ++c1[l1[i]];
+        ++ep;
+        if (ep == 0) {
+          std::fill(seen.begin(), seen.end(), uint16_t{0});
+          ep = 1;
+        }
+        for (size_t i = 1; i < k; ++i) {
+          const uint32_t* __restrict row_i = rk_k + static_cast<size_t>(l1[i]) * k;
+          for (size_t j = 1; j < k; ++j) {
+            const uint32_t id = row_i[j];
+            if (seen_p[id] != ep) {
+              seen_p[id] = ep;
+              ++c2[id];
+            }
+          }
+        }
+      }
+    }
+
+    inv_l1_.clear();
+    inv_l2_.clear();
+    inv_l1_.row_ptr.assign(n_ + 1, 0);
+    inv_l2_.row_ptr.assign(n_ + 1, 0);
+    std::vector<size_t> off1(workers * n_);
+    std::vector<size_t> off2(workers * n_);
+
+    size_t total1 = 0;
+    size_t total2 = 0;
+    for (size_t u = 0; u < n_; ++u) {
+      inv_l1_.row_ptr[u] = total1;
+      inv_l2_.row_ptr[u] = total2;
+      for (size_t t = 0; t < workers; ++t) {
+        off1[t * n_ + u] = total1;
+        off2[t * n_ + u] = total2;
+        total1 += cnt1[t * n_ + u];
+        total2 += cnt2[t * n_ + u];
+      }
+    }
+    inv_l1_.row_ptr[n_] = total1;
+    inv_l2_.row_ptr[n_] = total2;
+    std::vector<uint32_t>().swap(cnt1);
+    std::vector<uint32_t>().swap(cnt2);
+
+    const size_t upper_occurrences =
+        checked_add(total1, total2, "F5 occurrence index");
     occurrence_bytes_ = checked_add(
-        checked_mul(upper_occurrences, sizeof(F5Occurrence),
-                    "F5 occurrence index"),
-        checked_mul(n_, sizeof(std::vector<F5Occurrence>) * 2,
-                    "F5 occurrence rows"),
+        checked_mul(upper_occurrences, sizeof(uint32_t), "F5 occurrence index"),
+        checked_mul(checked_add(n_, 1, "F5 occurrence row_ptr"),
+                    sizeof(size_t) * 2, "F5 occurrence rows"),
         "F5 inverse storage");
-    const size_t map_bytes = checked_mul(
-        checked_mul(n_, (size_t)topK_ + 1, "RBO map entries"),
-        64, "RBO map nodes");
-    require_budget(checked_add(
-        checked_add(external_rank_bytes_,
-                    checked_mul(rk_.size(), sizeof(int), "rank copy"),
-                    "input ranks"),
-        checked_add(checked_add(map_bytes, occurrence_bytes_,
-                                "F5 indexes"),
-                    checked_mul(l2_bound, sizeof(uint32_t) * 2 +
-                                              sizeof(double),
-                                "F5 replay buffers"),
-                    "F5 live state"),
-        "F5 preflight"));
-    inv_l1_.resize(n_);
-    inv_l2_.resize(n_);
-    for (size_t a = 0; a < n_; ++a) {
-      inv_l1_[a].reserve(count1[a]);
-      inv_l2_[a].reserve(count2[a]);
-    }
-    for (size_t q = 0; q < n_; ++q) {
-      collect_l1(q, rk_, l_, topK_, l1);
-      for (size_t pos = 0; pos < l1.size(); ++pos)
-        inv_l1_[l1[pos]].push_back({(uint32_t)q, (uint32_t)pos});
-      l2.clear();
-      for (int i = 1; i < topK_; ++i) {
-        const uint32_t img_i = l1[(size_t)i];
-        for (int j = 1; j < topK_; ++j)
-          l2.push_back((uint32_t)rk_[(size_t)img_i * l_ + (size_t)j]);
+
+    inv_l1_.vals.resize(total1);
+    inv_l2_.vals.resize(total2);
+    uint32_t* __restrict v1 = inv_l1_.vals.data();
+    uint32_t* __restrict v2 = inv_l2_.vals.data();
+
+#ifdef _OPENMP
+    if (workers > 1) {
+#pragma omp parallel num_threads((int)workers)
+      {
+        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+        std::vector<uint16_t> seen(n_, 0);
+        uint16_t ep = 0;
+        uint16_t* __restrict seen_p = seen.data();
+        size_t* __restrict o1 = off1.data() + tid * n_;
+        size_t* __restrict o2 = off2.data() + tid * n_;
+        const size_t qs = q_begin[tid];
+        const size_t qe = q_begin[tid + 1];
+        for (size_t q = qs; q < qe; ++q) {
+          const uint32_t uq = static_cast<uint32_t>(q);
+          const uint32_t* __restrict l1 = rk_k + q * k;
+          for (size_t i = 0; i < k; ++i) v1[o1[l1[i]]++] = uq;
+          ++ep;
+          if (ep == 0) {
+            std::fill(seen.begin(), seen.end(), uint16_t{0});
+            ep = 1;
+          }
+          for (size_t i = 1; i < k; ++i) {
+            const uint32_t* __restrict row_i = rk_k + static_cast<size_t>(l1[i]) * k;
+            for (size_t j = 1; j < k; ++j) {
+              const uint32_t id = row_i[j];
+              if (seen_p[id] != ep) {
+                seen_p[id] = ep;
+                v2[o2[id]++] = uq;
+              }
+            }
+          }
+        }
       }
-      std::vector<uint32_t> unique = l2;
-      std::sort(unique.begin(), unique.end());
-      unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-      for (uint32_t id : unique)
-        inv_l2_[id].push_back({(uint32_t)q, 0});
+    } else
+#endif
+    {
+      std::vector<uint16_t> seen(n_, 0);
+      uint16_t ep = 0;
+      uint16_t* __restrict seen_p = seen.data();
+      size_t* __restrict o1 = off1.data();
+      size_t* __restrict o2 = off2.data();
+      for (size_t q = 0; q < n_; ++q) {
+        const uint32_t uq = static_cast<uint32_t>(q);
+        const uint32_t* __restrict l1 = rk_k + q * k;
+        for (size_t i = 0; i < k; ++i) v1[o1[l1[i]]++] = uq;
+        ++ep;
+        if (ep == 0) {
+          std::fill(seen.begin(), seen.end(), uint16_t{0});
+          ep = 1;
+        }
+        for (size_t i = 1; i < k; ++i) {
+          const uint32_t* __restrict row_i = rk_k + static_cast<size_t>(l1[i]) * k;
+          for (size_t j = 1; j < k; ++j) {
+            const uint32_t id = row_i[j];
+            if (seen_p[id] != ep) {
+              seen_p[id] = ep;
+              v2[o2[id]++] = uq;
+            }
+          }
+        }
+      }
     }
   }
 
   void release_f5_inverse() {
-    std::vector<std::vector<F5Occurrence>>().swap(inv_l1_);
-    std::vector<std::vector<F5Occurrence>>().swap(inv_l2_);
+    inv_l1_.clear();
+    inv_l2_.clear();
     occurrence_bytes_ = 0;
   }
 
@@ -1542,16 +2637,18 @@ class BFSTreeCore {
   long B_;
   size_t budget_bytes_;
   size_t external_rank_bytes_;
-  std::vector<ScratchRow> scratch_;
+  bfstree_detail::FlatScratchCSR scratch_;
   std::vector<size_t> inv_rowptr_;
   std::vector<uint32_t> inv_col_;
   std::vector<uint16_t> inv_pos16_;
   std::vector<uint32_t> inv_pos32_;
-  std::vector<std::map<int, float>> imgCor_;
-  std::vector<std::vector<F5Occurrence>> inv_l1_;
-  std::vector<std::vector<F5Occurrence>> inv_l2_;
+  bfstree_detail::FlatImgCorCSR ic_;
+  mutable std::vector<std::map<int, float>> imgCorCompat_;
+  bfstree_detail::FlatU32CSR inv_l1_;
+  bfstree_detail::FlatU32CSR inv_l2_;
   size_t occurrence_bytes_ = 0;
-  SparseRows w_;
+  bfstree_detail::ChunkedSparseRows w_;
+  mutable SparseRows wCompat_;
   size_t w_touched_ = 0;
   size_t w_storage_bytes_ = 0;
   std::vector<double> colsum_;
@@ -1559,6 +2656,7 @@ class BFSTreeCore {
   SparseRows rc8_;
   std::vector<double> colsum2_;
   size_t nnz_w_ = 0;
+  size_t rc_storage_bytes_ = 0;
 #ifdef BFSTREE_TEST_MUTATIONS
   int test_mutation_ = 0;
 #endif

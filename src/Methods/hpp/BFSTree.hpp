@@ -143,7 +143,7 @@ class BFSTree : public Method {
                std::to_string(core.nnz_w()) + ", W sparse=" +
                std::to_string(core.w_bytes() / (1024 * 1024)) +
                " MB, rc sparse=" +
-               std::to_string(BFSTreeCore::csr_bytes(core.rc()) / (1024 * 1024)) +
+               std::to_string(core.rc_bytes() / (1024 * 1024)) +
                " MB)");
   }
 
